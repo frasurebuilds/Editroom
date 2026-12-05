@@ -1067,8 +1067,10 @@ final class EditorModel: ObservableObject {
 
     private func didChange() {
         if !captionSelection.isEmpty {
-            let ids = Set(captionBlocks.map(\.id))
-            let valid = captionSelection.intersection(ids)
+            // A caption cut differently starts at another word: the pick stays on the caption that has the old first word.
+            let blocks = captionBlocks
+            let ids = Set(blocks.map(\.id))
+            let valid = Set(captionSelection.compactMap { id in ids.contains(id) ? id : CaptionLayout.holding(id, in: blocks)?.id })
             if valid != captionSelection { captionSelection = valid }
         }
         if project.captions == nil { captionsFocused = false }
@@ -2314,6 +2316,10 @@ final class EditorModel: ObservableObject {
         var h = Hasher()
         h.combine(project.captionedClips)
         h.combine(project.captionFixes)
+        h.combine(project.captionMarks)
+        // The style decides how long a caption is and how long it stays (to the end of the sequence, for the last).
+        h.combine(project.captions?.style)
+        h.combine(project.duration)
         h.combine(transcriptVersion)
         // Which of their files have loaded: a project just opened has none yet, and its captions come in as they do.
         for c in project.captionedClips { h.combine(c.assetID.map { media.soundURL($0) != nil } ?? false) }
@@ -2417,7 +2423,7 @@ final class EditorModel: ObservableObject {
     /// A caption's words as they're typed, shown at once; one undo step when typing ends (commitLive),
     /// or put back with discardLive. Empty text waits for more typing rather than removing the caption.
     func typeCaptionText(_ block: CaptionBlock, _ text: String) {
-        guard !text.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         live(autoCommit: false) { $0.setCaptionText(block, to: text) }
     }
 
@@ -2434,6 +2440,38 @@ final class EditorModel: ObservableObject {
         } else {
             mutate { p in if p.captions != nil { change(&p.captions!.style) } }
         }
+    }
+
+    /// One caption's own place, size and look; `live` for a slider or a drag in the viewer.
+    func setCaptionLook(_ id: String, live: Bool = false, _ change: (inout CaptionLook) -> Void) {
+        let blocks = captionBlocks
+        guard let block = blocks.first(where: { $0.id == id }) else { return }
+        let next = CaptionLayout.following(block, in: blocks)
+        if live {
+            self.live(autoCommit: false) { $0.setCaptionLook(block, next: next, change) }
+        } else {
+            mutate { $0.setCaptionLook(block, next: next, change) }
+        }
+    }
+
+    /// What's set on one word of a caption: where captions and lines break, its size and when it appears.
+    func setCaptionWord(_ block: CaptionBlock, _ word: CaptionBlock.Word, live: Bool = false, _ change: (inout CaptionMark) -> Void) {
+        let heard = media.transcript(block.assetID)?.words.first { abs($0.start - word.source) < CaptionLayout.markNear }?.text
+        if live {
+            self.live(autoCommit: false) { $0.setCaptionMark(block.assetID, at: word.source, text: heard, change) }
+        } else {
+            mutate { $0.setCaptionMark(block.assetID, at: word.source, text: heard, change) }
+        }
+    }
+
+    /// The same change on several words of a caption, as one step.
+    func setCaptionWords(_ block: CaptionBlock, _ words: [CaptionBlock.Word], live: Bool = false, _ change: (inout CaptionMark) -> Void) {
+        let said = media.transcript(block.assetID)?.words ?? []
+        let heard = words.map { w in said.first { abs($0.start - w.source) < CaptionLayout.markNear }?.text }
+        func all(_ p: inout Project) {
+            for (w, text) in zip(words, heard) { p.setCaptionMark(block.assetID, at: w.source, text: text, change) }
+        }
+        if live { self.live(autoCommit: false, all) } else { mutate(all) }
     }
 
     // MARK: Freeze frame

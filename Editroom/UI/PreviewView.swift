@@ -110,6 +110,14 @@ struct PreviewView: View {
         return visual.count == 1 ? visual[0] : nil
     }
 
+    /// The one picked caption, when no clip is picked and the playhead is on it: dragging in the viewer moves it.
+    private var draggedCaption: CaptionBlock? {
+        guard model.selection.isEmpty, model.captionSelection.count == 1, let id = model.captionSelection.first,
+              let b = model.captionBlocks.first(where: { $0.id == id }),
+              model.playhead >= b.start - 1e-3, model.playhead < b.end + 1e-3 else { return nil }
+        return b
+    }
+
     private func setTransform(_ id: UUID, _ body: @escaping (inout ClipTransform) -> Void) {
         model.live(autoCommit: false) { p in
             guard let i = p.index(of: id) else { return }
@@ -175,7 +183,19 @@ struct PreviewView: View {
                 .gesture(
                     DragGesture(minimumDistance: 2, coordinateSpace: .named("viewer"))
                         .onChanged { v in
-                            guard let c = target else { return }
+                            guard let c = target else {
+                                // No clip picked, one caption picked and showing: the drag moves that caption.
+                                guard let b = draggedCaption else { return }
+                                if moveStart == nil {
+                                    let style = model.project.captions?.style ?? CaptionStyle()
+                                    moveStart = (b.look?.x ?? style.across, b.look?.y ?? style.y)
+                                }
+                                guard let s = moveStart else { return }
+                                let nx = ((s.x + Double(v.translation.width / w)) * 1000).rounded() / 1000
+                                let ny = ((s.y + Double(v.translation.height / h)) * 1000).rounded() / 1000
+                                model.setCaptionLook(b.id, live: true) { $0.x = nx; $0.y = ny }
+                                return
+                            }
                             if c.kind == .text {
                                 if moveStart == nil { moveStart = (c.text.x, c.text.y) }
                                 guard let s = moveStart else { return }

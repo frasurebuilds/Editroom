@@ -528,6 +528,8 @@ struct Project: Codable, Equatable {
     var captions: CaptionTrack?
     /// Words fixed or left out on captions, by file.
     var captionFixes: [UUID: [CaptionFix]]?
+    /// Cuts, timing, sizes and looks set on words of a media file's transcript, by the file.
+    var captionMarks: [UUID: [CaptionMark]]?
     /// Folders on disk brought in whole, which the Media panel mirrors (see MediaFolders.swift).
     var folders: [MediaFolder]?
     /// Files (or whole folders) in those folders taken out of the project, so they don't come back when
@@ -1220,6 +1222,7 @@ extension Project {
         if captions != nil, !clips.contains(where: { $0.captioned == true }) {
             captions = nil
             captionFixes = nil
+            captionMarks = nil
         }
     }
 }

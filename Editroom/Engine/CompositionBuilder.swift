@@ -621,7 +621,7 @@ enum TextRenderer {
             .paragraphStyle: para,
         ])
         if let tracking = style.tracking, tracking != 0 {
-            track(attr, by: CGFloat(tracking / 100) * pt, width: renderSize.width * 0.94)
+            track(attr, fraction: CGFloat(tracking / 100), width: renderSize.width * 0.94)
         }
         let opts: NSString.DrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
         let bounds = attr.boundingRect(with: CGSize(width: renderSize.width * 0.94, height: .greatestFiniteMagnitude), options: opts)
@@ -673,11 +673,12 @@ enum TextRenderer {
         return image
     }
 
-    /// Spreads the letters by `amount` points on top of the font's kerning, with none after each line's last letter:
-    /// tracking follows every letter, so a line ending in it would sit off-centre. Lines that wrap on their own at
+    /// Spreads the letters by `fraction` of their size on top of the font's kerning, with none after each line's last
+    /// letter: tracking follows every letter, so a line ending in it would sit off-centre. Lines that wrap on their own at
     /// `width` get a line break where they wrap first (after the spaces there, so no letter pair changes), so that
-    /// taking the tracking off a line's end can't move where the lines wrap.
-    @MainActor private static func track(_ attr: NSMutableAttributedString, by amount: CGFloat, width: CGFloat) {
+    /// taking the tracking off a line's end can't move where the lines wrap. `spaceExtra` widens each space by that
+    /// many points more (captions, whose outline eats into the gap).
+    static func track(_ attr: NSMutableAttributedString, fraction: CGFloat, width: CGFloat, spaceExtra: CGFloat = 0, size: CGFloat? = nil) {
         func isBreak(_ c: unichar) -> Bool { CharacterSet.newlines.contains(UnicodeScalar(c) ?? " ") }
         func isSpace(_ c: unichar) -> Bool { CharacterSet.whitespaces.contains(UnicodeScalar(c) ?? "x") }
         func untrackLineEnds() {
@@ -695,7 +696,20 @@ enum TextRenderer {
             }
             untrack(to: s.length)
         }
-        attr.addAttribute(.tracking, value: amount, range: NSRange(location: 0, length: attr.length))
+        // By the size given (a caption's bigger word keeps the spacing of the words around it), or each run by its own.
+        var runs: [(NSRange, CGFloat)] = []
+        attr.enumerateAttribute(.font, in: NSRange(location: 0, length: attr.length)) { font, range, _ in
+            runs.append((range, fraction * (size ?? (font as? NSFont)?.pointSize ?? 0)))
+        }
+        for (range, amount) in runs { attr.addAttribute(.tracking, value: amount, range: range) }
+        let amount = runs.map(\.1).min() ?? 0
+        if spaceExtra != 0 {
+            let s = attr.string as NSString
+            for i in 0..<s.length where isSpace(s.character(at: i)) {
+                let now = attr.attribute(.tracking, at: i, effectiveRange: nil) as? CGFloat ?? 0
+                attr.addAttribute(.tracking, value: now + spaceExtra, range: NSRange(location: i, length: 1))
+            }
+        }
         untrackLineEnds()
 
         // Where the lines wrap. Narrower by any negative tracking, which a line gets back when its last letter

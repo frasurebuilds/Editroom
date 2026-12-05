@@ -13,6 +13,9 @@ struct InspectorView: View {
     @State private var hueRange = HueSaturation.Range.master
     /// A section just added from the + (by its title): the Inspector scrolls to it, so it's never added out of view.
     @State private var reveal: String?
+    /// The word picked in the caption's Words section: the caption's id and the word's place in it.
+    @State private var captionWords: Set<String> = []
+    @State private var captionAnchor: Int?
     @State private var rampOrigin: [Clip]?
     /// Where the playhead was before a ramp dot's drag moved it to the dot; put back when the drag ends.
     @State private var rampPlayhead: Double?
@@ -128,26 +131,66 @@ struct InspectorView: View {
             if picked.count == 1, let b = picked.first {
                 InspectorSection("Caption") {
                     CaptionTextField(model: model, block: b)
-                    Text("Corrections apply wherever this clip is used. Delete removes these words from the captions.")
+                    Text("Return starts a new line. Corrections apply wherever this clip is used. Delete removes these words from the captions.")
                         .font(.system(size: 10.5))
                         .foregroundStyle(Theme.textFaint)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                captionOwnSection(b, style: track.style)
+                captionWordsSection(b, style: track.style)
             }
+            let done: (Bool) -> Void = { if !$0 { model.commitLive() } }
             InspectorSection("Style") {
+                titleRow("Font", icon: "textformat") {
+                    FontPicker(selection: track.style.fontName ?? "") { family in
+                        model.setCaptionStyle { $0.fontName = family.isEmpty ? nil : family }
+                    }
+                    .frame(width: 150)
+                }
+                titleRow("Weight", icon: "bold") {
+                    Segments(options: ["Regular", "Bold"], selected: track.style.isBold ? 1 : 0) { i in
+                        model.setCaptionStyle { $0.bold = i == 1 ? nil : false }
+                    }
+                    .frame(width: 150)
+                }
                 ParamRow(icon: .symbol("textformat.size"), label: "Size", value: track.style.size, range: CaptionStyle.sizeRange,
+                         logarithmic: true,
                          format: { "\(Int($0.rounded()))" },
-                         onEditing: { if !$0 { model.commitLive() } },
+                         onEditing: done,
                          onChange: { v in model.setCaptionStyle(live: true) { $0.size = v.rounded() } })
+                ParamRow(icon: .symbol("arrow.left.and.right.text.vertical"), label: "Tracking", value: track.style.tracking ?? 0,
+                         range: CaptionStyle.trackingRange, step: 0.5,
+                         format: { v in
+                             let r = (v * 10).rounded() / 10
+                             return r == r.rounded() ? "\(Int(r))%" : String(format: "%.1f%%", r)
+                         },
+                         onEditing: done,
+                         onChange: { v in
+                             let r = (v * 10).rounded() / 10
+                             model.setCaptionStyle(live: true) { $0.tracking = r == 0 ? nil : r }
+                         })
                 ParamRow(icon: .symbol("arrow.up.and.down"), label: "Position", value: track.style.y * 100, range: 10...95,
                          format: { "\(Int($0.rounded()))%" },
-                         onEditing: { if !$0 { model.commitLive() } },
+                         onEditing: done,
                          onChange: { v in model.setCaptionStyle(live: true) { $0.y = (v / 100 * 1000).rounded() / 1000 } })
+                ParamRow(icon: .symbol("arrow.left.and.right"), label: "Across", value: track.style.across * 100, range: 0...100,
+                         format: { "\(Int($0.rounded()))%" },
+                         onEditing: done,
+                         onChange: { v in model.setCaptionStyle(live: true) { $0.x = v.rounded() == 50 ? nil : v.rounded() / 100 } })
+                    .help("Where the captions sit across the frame: the middle of centred captions, the edge of left or right ones")
+                titleRow("Align", icon: "text.aligncenter") {
+                    Segments(options: ["Left", "Center", "Right"], selected: CaptionAlign.allCases.firstIndex(of: track.style.alignment) ?? 1) { i in
+                        model.setCaptionStyle { $0.align = i == 1 ? nil : CaptionAlign.allCases[i] }
+                    }
+                    .frame(width: 150)
+                }
                 captionColorRow("Text", icon: "textformat", on: nil, color: track.style.textColor) { s, c in s.textColor = c }
                 captionColorRow("Word highlight", icon: "highlighter", on: track.style.highlight, color: track.style.highlightColor,
                                 toggle: { $0.highlight.toggle() }) { s, c in s.highlightColor = c }
                 captionColorRow("Outline", icon: "a.square", on: track.style.outline, color: track.style.outlineColor,
                                 toggle: { $0.outline.toggle() }) { s, c in s.outlineColor = c }
+                captionColorRow("Other colour", icon: "circle.lefthalf.filled", on: nil, color: track.style.otherColor) { s, c in s.altColor = c }
+                    .help("The colour of captions set to Other under This Caption; they have no shadow")
                 if model.captionsWaiting {
                     Text("Listening for what's said in the captioned clips…")
                         .font(.system(size: 10.5))
@@ -158,6 +201,72 @@ struct InspectorView: View {
                         .font(.system(size: 10.5))
                         .foregroundStyle(Theme.textDim)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            captionShadowSection(track.style, done: done)
+            InspectorSection("Lines", collapsedByDefault: true, marked: track.style.lineChars != nil || track.style.lineHeight != nil) {
+                // All the way down is automatic: lines as wide as the frame allows, at the font's own height.
+                ParamRow(icon: .symbol("text.justify.left"), label: "Longest", value: Double(track.style.lineChars ?? 3), range: 3...60,
+                         format: { $0.rounded() < 4 ? "Auto" : "\(Int($0.rounded()))" },
+                         onEditing: done,
+                         onChange: { v in model.setCaptionStyle(live: true) { $0.lineChars = v.rounded() < 4 ? nil : Int(v.rounded()) } })
+                    .help("The most letters on a line. Auto fills the frame's width.")
+                ParamRow(icon: .symbol("arrow.up.and.down.text.horizontal"), label: "Height", value: (track.style.lineHeight ?? 0.49) * 100, range: 49...200,
+                         format: { $0.rounded() < 50 ? "Auto" : "\(Int($0.rounded()))%" },
+                         onEditing: done,
+                         onChange: { v in model.setCaptionStyle(live: true) { $0.lineHeight = v.rounded() < 50 ? nil : v.rounded() / 100 } })
+                    .help("From one line to the next, as a share of the type's size. Auto is the font's own.")
+            }
+            InspectorSection("Timing", collapsedByDefault: true,
+                             marked: track.style.reveals || track.style.phraseChars != nil || track.style.phraseSeconds != nil || track.style.stays > 0) {
+                titleRow("Words", icon: "text.word.spacing") {
+                    Segments(options: ["Together", "As said"], selected: track.style.reveals ? 1 : 0) { i in
+                        model.setCaptionStyle { $0.reveal = i == 1 ? true : nil }
+                    }
+                    .frame(width: 150)
+                }
+                ParamRow(icon: .symbol("character.cursor.ibeam"), label: "Length", value: Double(track.style.maxChars), range: 8...80,
+                         format: { "\(Int($0.rounded()))" },
+                         onEditing: done,
+                         onChange: { v in model.setCaptionStyle(live: true) { $0.phraseChars = Int(v.rounded()) == 26 ? nil : Int(v.rounded()) } })
+                    .help("The most letters in one caption")
+                ParamRow(icon: .symbol("timer"), label: "Longest", value: track.style.maxSeconds, range: 0.5...8, step: 0.1,
+                         format: { String(format: "%.1f s", $0) },
+                         onEditing: done,
+                         onChange: { v in
+                             let r = (v * 10).rounded() / 10
+                             model.setCaptionStyle(live: true) { $0.phraseSeconds = r == 2.6 ? nil : r }
+                         })
+                    .help("The longest one caption's words run")
+                ParamRow(icon: .symbol("hourglass"), label: "Hold", value: track.style.stays, range: 0...5, step: 0.1,
+                         format: { $0 < 0.05 ? "Off" : String(format: "%.1f s", $0) },
+                         onEditing: done,
+                         onChange: { v in
+                             let r = (v * 10).rounded() / 10
+                             model.setCaptionStyle(live: true) { $0.linger = r == 0 ? nil : r }
+                         })
+                    .help("How long a caption stays after its last word, until the next one starts")
+            }
+        }
+    }
+
+    /// The captions' drop shadow, as a title's: on or off with its eye. Folded until it's used.
+    @ViewBuilder private func captionShadowSection(_ style: CaptionStyle, done: @escaping (Bool) -> Void) -> some View {
+        let sh = style.shadow ?? TextShadow(on: false)
+        InspectorSection("Shadow", collapsedByDefault: true, marked: style.showsShadow,
+                         accessory: AnyView(CaptionEye(on: sh.on) {
+                             model.setCaptionStyle { s in
+                                 var v = s.shadow ?? TextShadow(on: false)
+                                 v.on.toggle()
+                                 s.shadow = v
+                             }
+                         })) {
+            shadowRows(sh, done: done) { body in
+                model.setCaptionStyle(live: true) { s in
+                    var v = s.shadow ?? TextShadow()
+                    v.on = true
+                    body(&v)
+                    s.shadow = v
                 }
             }
         }
@@ -182,6 +291,150 @@ struct InspectorView: View {
             Spacer()
             ColorField(color: color) { c in model.setCaptionStyle(live: true, settles: true) { set(&$0, c) } }
                 .dimmedWell(on == false)
+        }
+    }
+
+    /// One caption's own place, size and colour, apart from the style the rest share.
+    @ViewBuilder private func captionOwnSection(_ b: CaptionBlock, style: CaptionStyle) -> some View {
+        let look = b.look ?? CaptionLook()
+        let done: (Bool) -> Void = { if !$0 { model.commitLive() } }
+        InspectorSection("This Caption", marked: b.look != nil) {
+            ParamRow(icon: .symbol("arrow.left.and.right"), label: "Across", value: (look.x ?? style.across) * 100, range: 0...100,
+                     format: { "\(Int($0.rounded()))%" },
+                     onEditing: done,
+                     onChange: { v in model.setCaptionLook(b.id, live: true) { $0.x = v.rounded() / 100 } })
+            ParamRow(icon: .symbol("arrow.up.and.down"), label: "Position", value: (look.y ?? style.y) * 100, range: 2...98,
+                     format: { "\(Int($0.rounded()))%" },
+                     onEditing: done,
+                     onChange: { v in model.setCaptionLook(b.id, live: true) { $0.y = v.rounded() / 100 } })
+            titleRow("Align", icon: "text.aligncenter") {
+                Segments(options: ["Left", "Center", "Right"], selected: CaptionAlign.allCases.firstIndex(of: look.align ?? style.alignment) ?? 1) { i in
+                    model.setCaptionLook(b.id) { $0.align = CaptionAlign.allCases[i] }
+                }
+                .frame(width: 150)
+            }
+            ParamRow(icon: .symbol("textformat.size"), label: "Size", value: look.size ?? style.size, range: CaptionStyle.sizeRange,
+                     logarithmic: true,
+                     format: { "\(Int($0.rounded()))" },
+                     onEditing: done,
+                     onChange: { v in model.setCaptionLook(b.id, live: true) { $0.size = v.rounded() } })
+            titleRow("Colour", icon: "circle.lefthalf.filled") {
+                Segments(options: ["Main", "Other"], selected: look.variant == true ? 1 : 0) { i in
+                    model.setCaptionLook(b.id) { $0.variant = i == 1 ? true : nil }
+                }
+                .frame(width: 150)
+            }
+            ParamRow(icon: .symbol("hourglass"), label: "Hold", value: look.hold ?? style.stays, range: 0...5, step: 0.1,
+                     format: { $0 < 0.05 ? "Off" : String(format: "%.1f s", $0) },
+                     onEditing: done,
+                     onChange: { v in model.setCaptionLook(b.id, live: true) { $0.hold = (v * 10).rounded() / 10 } })
+                .help("How long this caption stays after its last word, until the next one starts")
+            HStack {
+                Spacer()
+                Button("Reset") { model.setCaptionLook(b.id) { $0 = CaptionLook() } }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11))
+                    .foregroundStyle(b.look == nil ? Theme.textFaint : Theme.textDim)
+                    .disabled(b.look == nil)
+                    .help("Back to the style the other captions have")
+            }
+        }
+    }
+
+    /// The caption's words, a row to each line: how big they are, their colour and when they appear, for the ones
+    /// picked or for all of them; and where a caption or a line starts, for one.
+    @ViewBuilder private func captionWordsSection(_ b: CaptionBlock, style: CaptionStyle) -> some View {
+        let picked = b.words.indices.filter { captionWords.contains("\(b.id)#\($0)") }
+        let done: (Bool) -> Void = { if !$0 { model.commitLive() } }
+        // The lines as they're drawn, each the places of its words.
+        let starts = Set(CaptionRenderer.lineStarts(b.words, lineChars: style.lineChars) ?? [])
+        let lines: [[Int]] = b.words.indices.reduce(into: []) { out, i in
+            if i == 0 || starts.contains(i) { out.append([i]) } else { out[out.count - 1].append(i) }
+        }
+        let pick: ([Int]) -> Void = { some in
+            captionWords = Set(some.map { "\(b.id)#\($0)" })
+            captionAnchor = some.first
+        }
+        InspectorSection("Words") {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(lines.indices, id: \.self) { n in
+                    HStack(alignment: .top, spacing: 4) {
+                        if lines.count > 1 {
+                            CaptionLineHandle(number: n + 1, on: !picked.isEmpty && picked == lines[n]) {
+                                pick(picked == lines[n] ? [] : lines[n])
+                            }
+                        }
+                        WordFlow(spacing: 4) {
+                            ForEach(lines[n], id: \.self) { i in
+                                let w = b.words[i]
+                                let mark = model.project.captionMark(b.assetID, at: w.source)
+                                CaptionWordChip(text: w.text, on: picked.contains(i),
+                                                marked: mark.map { $0.cut != nil || $0.shift != nil || $0.scale != nil || $0.other != nil } ?? false) {
+                                    let keys = NSEvent.modifierFlags
+                                    if keys.contains(.shift), let from = captionAnchor, from < b.words.count, !picked.isEmpty {
+                                        captionWords = Set((min(from, i)...max(from, i)).map { "\(b.id)#\($0)" })
+                                    } else if keys.contains(.command) {
+                                        var some = Set(picked)
+                                        if some.contains(i) { some.remove(i) } else { some.insert(i) }
+                                        captionWords = Set(some.map { "\(b.id)#\($0)" })
+                                        captionAnchor = i
+                                    } else {
+                                        pick(picked == [i] ? [] : [i])
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .help("Click a word to pick it, or a line's number for the line. Shift-click picks all the words up to one, Command-click adds or removes one. With none picked, changes are for all of them.")
+            // With none picked, every word.
+            let words = picked.isEmpty ? b.words : picked.map { b.words[$0] }
+            if let w = words.first {
+                let mark = model.project.captionMark(b.assetID, at: w.source)
+                let marks = words.compactMap { model.project.captionMark(b.assetID, at: $0.source) }
+                if picked.count == 1 {
+                    let cuts: [CaptionMark.Cut?] = [nil, .join, .line, .caption]
+                    Segments(options: ["Auto", "Join", "New line", "New caption"], selected: cuts.firstIndex(of: mark?.cut) ?? 0) { n in
+                        model.setCaptionWord(b, w) { $0.cut = cuts[n] }
+                    }
+                    .help("Auto lets captions break where they will. Join keeps this word with the one before. New line and New caption start one here.")
+                }
+                ParamRow(icon: .symbol("textformat.size"), label: "Size", value: (mark?.scale ?? 1) * 100, range: 50...300,
+                         logarithmic: true,
+                         format: { "\(Int($0.rounded()))%" },
+                         onEditing: done,
+                         onChange: { v in model.setCaptionWords(b, words, live: true) { $0.scale = (v / 5).rounded() * 5 / 100 } })
+                titleRow("Colour", icon: "circle.lefthalf.filled") {
+                    let whole = b.look?.variant == true
+                    Segments(options: ["Main", "Other"], selected: (w.other ?? whole) ? 1 : 0) { n in
+                        model.setCaptionWords(b, words) { $0.other = (n == 1) == whole ? nil : n == 1 }
+                    }
+                    .frame(width: 150)
+                }
+                ParamRow(icon: .symbol("clock.arrow.2.circlepath"), label: "Shift", value: mark?.shift ?? 0, range: CaptionMark.shiftRange, step: 0.01,
+                         format: { abs($0) < 0.005 ? "0 s" : String(format: "%+.2f s", $0) },
+                         onEditing: done,
+                         onChange: { v in model.setCaptionWords(b, words, live: true) { $0.shift = (v * 100).rounded() / 100 } })
+                    .help("Shows the word sooner or later than it's said, never before the word ahead of it or after the one that follows")
+                HStack {
+                    Text(picked.isEmpty ? "All words" : picked.count == 1 ? "1 word" : "\(picked.count) words")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Theme.textFaint)
+                    Spacer()
+                    // All of them reset keeps where the lines and captions break.
+                    Button("Reset") {
+                        model.setCaptionWords(b, words) {
+                            if !picked.isEmpty { $0.cut = nil }
+                            $0.scale = nil; $0.shift = nil; $0.other = nil
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11))
+                    .foregroundStyle(marks.isEmpty ? Theme.textFaint : Theme.textDim)
+                    .disabled(marks.isEmpty)
+                }
+            }
         }
     }
 
@@ -1242,24 +1495,30 @@ struct InspectorView: View {
                                  }
                              }
                          })) {
-            Group {
-                titleColorRow("Color", icon: "paintpalette", color: sh.color, dim: !sh.on) { col in set { $0.color = col } }
-                ParamRow(icon: .symbol("circle.lefthalf.filled"), label: "Opacity", value: sh.opacity * 100, range: 0...100,
-                         format: { "\(Int($0.rounded()))%" }, onEditing: done,
-                         onChange: { v in set { $0.opacity = v.rounded() / 100 } })
-                ParamRow(icon: .symbol("aqi.medium"), label: "Blur", value: sh.blur, range: 0...60,
-                         format: { "\(Int($0.rounded()))" }, onEditing: done,
-                         onChange: { v in set { $0.blur = v.rounded() } })
-                ParamRow(icon: .symbol("arrow.down"), label: "Distance", value: sh.distance, range: 0...60,
-                         format: { "\(Int($0.rounded()))" }, onEditing: done,
-                         onChange: { v in set { $0.distance = v.rounded() } })
-                ParamRow(icon: .symbol("angle"), label: "Angle", value: sh.angle ?? 180, range: 0...360,
-                         format: { "\(Int($0.rounded()))°" }, onEditing: done,
-                         onChange: { v in set { $0.angle = v.rounded() == 180 ? nil : v.rounded() } })
-                    .help("Which way the shadow falls: 0° up, 90° right, 180° down")
-            }
-            .opacity(sh.on ? 1 : 0.5)
+            shadowRows(sh, done: done, set: set)
         }
+    }
+
+    /// A drop shadow's rows, for a title or the captions: its colour, how strong, how soft, how far and which way.
+    private func shadowRows(_ sh: TextShadow, done: @escaping (Bool) -> Void,
+                            set: @escaping (@escaping (inout TextShadow) -> Void) -> Void) -> some View {
+        Group {
+            titleColorRow("Color", icon: "paintpalette", color: sh.color, dim: !sh.on) { col in set { $0.color = col } }
+            ParamRow(icon: .symbol("circle.lefthalf.filled"), label: "Opacity", value: sh.opacity * 100, range: 0...100,
+                     format: { "\(Int($0.rounded()))%" }, onEditing: done,
+                     onChange: { v in set { $0.opacity = v.rounded() / 100 } })
+            ParamRow(icon: .symbol("aqi.medium"), label: "Blur", value: sh.blur, range: 0...60,
+                     format: { "\(Int($0.rounded()))" }, onEditing: done,
+                     onChange: { v in set { $0.blur = v.rounded() } })
+            ParamRow(icon: .symbol("arrow.down"), label: "Distance", value: sh.distance, range: 0...60,
+                     format: { "\(Int($0.rounded()))" }, onEditing: done,
+                     onChange: { v in set { $0.distance = v.rounded() } })
+            ParamRow(icon: .symbol("angle"), label: "Angle", value: sh.angle ?? 180, range: 0...360,
+                     format: { "\(Int($0.rounded()))°" }, onEditing: done,
+                     onChange: { v in set { $0.angle = v.rounded() == 180 ? nil : v.rounded() } })
+                .help("Which way the shadow falls: 0° up, 90° right, 180° down")
+        }
+        .opacity(sh.on ? 1 : 0.5)
     }
 
     /// A row in a title's sections: icon, name, then its control on the right.
@@ -2125,6 +2384,87 @@ private struct TitleTextBox: View {
 }
 
 /// A choice of a few, side by side in one field, the picked one raised (Regular or Bold).
+/// Lays views out in rows, left to right, starting a new row when one is full.
+private struct WordFlow: Layout {
+    var spacing: CGFloat = 4
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? .infinity
+        let rows = place(subviews, width: width)
+        return CGSize(width: width == .infinity ? rows.width : width, height: rows.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for (view, at) in zip(subviews, place(subviews, width: bounds.width).points) {
+            view.place(at: CGPoint(x: bounds.minX + at.x, y: bounds.minY + at.y), anchor: .topLeading, proposal: .unspecified)
+        }
+    }
+
+    private func place(_ subviews: Subviews, width: CGFloat) -> (points: [CGPoint], width: CGFloat, height: CGFloat) {
+        var points: [CGPoint] = []
+        var x: CGFloat = 0, y: CGFloat = 0, row: CGFloat = 0, widest: CGFloat = 0
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > 0, x + size.width > width {
+                x = 0
+                y += row + spacing
+                row = 0
+            }
+            points.append(CGPoint(x: x, y: y))
+            x += size.width + spacing
+            row = max(row, size.height)
+            widest = max(widest, x - spacing)
+        }
+        return (points, widest, y + row)
+    }
+}
+
+/// One word of the picked caption, to pick in turn.
+/// A line's number beside its words: picks the line.
+private struct CaptionLineHandle: View {
+    let number: Int
+    let on: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Text("\(number)")
+                .font(.system(size: 10, weight: on ? .semibold : .regular).monospacedDigit())
+                .foregroundStyle(on || hovering ? Theme.text : Theme.textFaint)
+                .frame(width: 16, height: 22)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(on ? Theme.ink.opacity(0.14) : (hovering ? Theme.hover : .clear)))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+    }
+}
+
+private struct CaptionWordChip: View {
+    let text: String
+    let on: Bool
+    /// Something's set on it.
+    let marked: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(text)
+                .font(.system(size: 11, weight: on || marked ? .semibold : .regular))
+                .foregroundStyle(on || hovering ? Theme.text : Theme.textDim)
+                .lineLimit(1)
+                .padding(.horizontal, 7)
+                .frame(height: 22)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(on ? Theme.ink.opacity(0.14) : (hovering ? Theme.hover : Theme.field)))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+    }
+}
+
 private struct Segments: View {
     let options: [String]
     let selected: Int
@@ -3694,19 +4034,24 @@ private struct CaptionTextField: View {
     @FocusState private var focused: Bool
 
     var body: some View {
-        TextField("", text: $text, axis: .vertical)
-            .textFieldStyle(.plain)
+        // Return starts a line, as in a title's words; Command-Return or a click elsewhere ends the typing.
+        TextEditor(text: $text)
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(Theme.text)
-            .lineLimit(1...4)
+            .scrollContentBackground(.hidden)
             .focused($focused)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 7)
+            .padding(6)
+            .frame(height: 68)
+            .onKeyPress(.return, phases: .down) { press in
+                guard press.modifiers.contains(.command) else { return .ignored }
+                focused = false
+                return .handled
+            }
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.field))
             // Outlined while typing in it, like the other fields.
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.text.opacity(focused ? 0.85 : 0)))
-            .onAppear { text = block.text; takeRequest() }
-            .onChange(of: block) { _, b in if !focused { text = b.text } }
+            .onAppear { text = block.lines; takeRequest() }
+            .onChange(of: block) { _, b in if !focused { text = b.lines } }
             .onChange(of: model.captionEditRequest) { _, _ in takeRequest() }
             // Shown in the viewer as it's typed (the playhead goes to the caption if it's elsewhere).
             .onChange(of: text) { _, t in
@@ -3721,11 +4066,10 @@ private struct CaptionTextField: View {
                     commit()
                 }
             }
-            .onSubmit { focused = false }
             .onExitCommand {
                 cancelled = true
                 model.discardLive()
-                text = block.text
+                text = block.lines
                 focused = false
             }
     }
