@@ -110,6 +110,25 @@ struct PreviewView: View {
         return visual.count == 1 ? visual[0] : nil
     }
 
+    /// The one picked caption, when no clip is picked and the playhead is on it: dragging in the viewer moves it.
+    private var draggedCaption: CaptionBlock? {
+        guard model.selection.isEmpty, model.captionSelection.count == 1, let id = model.captionSelection.first,
+              let b = model.captionBlocks.first(where: { $0.id == id }),
+              model.playhead >= b.start - 1e-3, model.playhead < b.end + 1e-3 else { return nil }
+        return b
+    }
+
+    /// Where a caption is drawn, in the viewer's points.
+    private func captionFrame(_ b: CaptionBlock, w: CGFloat, h: CGFloat) -> CGRect? {
+        let style = model.project.captions?.style ?? CaptionStyle()
+        let layers = CaptionRenderer.layers([b], style: style)
+        let out = CGSize(width: model.project.width, height: model.project.height)
+        guard let layer = layers.first(where: { model.playhead >= $0.start && model.playhead < $0.end }) ?? layers.last,
+              let e = layer.image(output: out)?.extent, out.width > 0 else { return nil }
+        let k = w / out.width
+        return CGRect(x: e.minX * k, y: (out.height - e.maxY) * k, width: e.width * k, height: e.height * k)
+    }
+
     private func setTransform(_ id: UUID, _ body: @escaping (inout ClipTransform) -> Void) {
         model.live(autoCommit: false) { p in
             guard let i = p.index(of: id) else { return }
@@ -168,6 +187,14 @@ struct PreviewView: View {
                     if let c = clip, c.isTransformable, let m = c.mask, m.on, !model.isPlaying, source.current == nil {
                         MaskHandles(model: model, clip: c, mask: m, w: w, h: h)
                     }
+                    // The picked caption, outlined where it sits: it's the thing a drag here moves.
+                    if !model.isPlaying, source.current == nil, let b = draggedCaption, let r = captionFrame(b, w: w, h: h) {
+                        RoundedRectangle(cornerRadius: 3, style: .continuous)
+                            .stroke(Color.white.opacity(0.9), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                            .frame(width: r.width, height: r.height)
+                            .offset(x: r.minX, y: r.minY)
+                            .allowsHitTesting(false)
+                    }
                 }
                 .frame(width: w, height: h, alignment: .topLeading)
                 .coordinateSpace(name: "viewer")
@@ -175,7 +202,19 @@ struct PreviewView: View {
                 .gesture(
                     DragGesture(minimumDistance: 2, coordinateSpace: .named("viewer"))
                         .onChanged { v in
-                            guard let c = target else { return }
+                            guard let c = target else {
+                                // No clip picked, one caption picked and showing: the drag moves that caption.
+                                guard let b = draggedCaption else { return }
+                                if moveStart == nil {
+                                    let style = model.project.captions?.style ?? CaptionStyle()
+                                    moveStart = (b.look?.x ?? style.across, b.look?.y ?? style.y)
+                                }
+                                guard let s = moveStart else { return }
+                                let nx = (min(1, max(0, s.x + Double(v.translation.width / w))) * 1000).rounded() / 1000
+                                let ny = (min(1, max(0, s.y + Double(v.translation.height / h))) * 1000).rounded() / 1000
+                                model.setCaptionLook(b.id, live: true) { $0.x = nx; $0.y = ny }
+                                return
+                            }
                             if c.kind == .text {
                                 if moveStart == nil { moveStart = (c.text.x, c.text.y) }
                                 guard let s = moveStart else { return }

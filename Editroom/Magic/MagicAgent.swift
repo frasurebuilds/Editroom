@@ -239,7 +239,8 @@ final class MagicAgent: ObservableObject {
         says "speech"), get_transcript gives what's said with times: cut pauses, retakes and filler between \
         sentences, keep sentences whole, and put other shots over the talking where it helps. For captions or subtitles, use \
         set_captions, never add_title: it captions what's said, timed to the speech, and keeps up with every later edit; its \
-        edit option fixes a misheard word or takes a caption out. analyze_media finds a clip's best \
+        edit option fixes a misheard word or takes a caption out, and places single captions or sizes and colors \
+        single words (get_captions lists them with their words). analyze_media finds a clip's best \
         moments, or a song's tempo and bar starts.
         3. Choose. Leave out shots that are blurry, dark, shaky, accidental, near-duplicates of a better one, or \
         screenshots. Find an order that tells something: an opening that sets the scene, a build, the best moments, \
@@ -664,6 +665,7 @@ final class MagicAgent: ObservableObject {
         case "note_media": "noting"
         case "analyze_media": "studying"
         case "get_transcript": "listening"
+        case "get_captions": "reading"
         case "add_clip", "trim_clip", "move_clip", "split_clip", "delete_clips", "set_sequence", "add_track": "cutting"
         case "set_grade": "grading"
         case "add_title", "set_title_style": "titling"

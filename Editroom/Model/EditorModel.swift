@@ -2332,6 +2332,7 @@ final class EditorModel: ObservableObject {
         var h = Hasher()
         h.combine(project.captionedClips)
         h.combine(project.captionFixes)
+        h.combine(project.captionMarks)
         // The style decides how long a caption is and how long it stays (to the end of the sequence, for the last).
         h.combine(project.captions?.style)
         h.combine(project.duration)
@@ -2483,7 +2484,7 @@ final class EditorModel: ObservableObject {
     /// A caption's words as they're typed, shown at once; one undo step when typing ends (commitLive),
     /// or put back with discardLive. Empty text waits for more typing rather than removing the caption.
     func typeCaptionText(_ block: CaptionBlock, _ text: String) {
-        guard !text.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         live(autoCommit: false) { $0.setCaptionText(block, to: text) }
     }
 
@@ -2499,6 +2500,42 @@ final class EditorModel: ObservableObject {
             self.live(autoCommit: settles) { p in if p.captions != nil { change(&p.captions!.style) } }
         } else {
             mutate { p in if p.captions != nil { change(&p.captions!.style) } }
+        }
+    }
+
+    /// One caption's own place, alignment and hold; `live` for a slider or a drag in the viewer.
+    func setCaptionLook(_ id: String, live: Bool = false, _ change: (inout CaptionLook) -> Void) {
+        let blocks = captionBlocks
+        guard let block = blocks.first(where: { $0.id == id }) else { return }
+        let next = CaptionLayout.following(block, in: blocks)
+        if live {
+            self.live(autoCommit: false) { $0.setCaptionLook(block, next: next, change) }
+        } else {
+            mutate { $0.setCaptionLook(block, next: next, change) }
+        }
+    }
+
+    /// What's set on words of a caption (size, colour, when they appear): the same change on each, as one step.
+    func setCaptionWords(_ block: CaptionBlock, _ words: [CaptionBlock.Word], live: Bool = false, _ change: (inout CaptionMark) -> Void) {
+        let said = media.transcript(block.assetID)?.words ?? []
+        let heard = words.map { w in said.first { abs($0.start - w.source) < CaptionLayout.markNear }?.text }
+        func all(_ p: inout Project) {
+            for (w, text) in zip(words, heard) { p.setCaptionMark(block.assetID, at: w.source, text: text, change) }
+        }
+        if live { self.live(autoCommit: false, all) } else { mutate(all) }
+    }
+
+    /// A caption back as the rest are: its own place, alignment and hold gone, and what's set on its words.
+    /// The lines typed into it stay.
+    func resetCaption(_ id: String) {
+        let blocks = captionBlocks
+        guard let block = blocks.first(where: { $0.id == id }) else { return }
+        let next = CaptionLayout.following(block, in: blocks)
+        mutate { p in
+            if block.look != nil { p.setCaptionLook(block, next: next) { $0 = CaptionLook() } }
+            for w in block.words where p.captionMark(block.assetID, at: w.source)?.isStyled == true {
+                p.setCaptionMark(block.assetID, at: w.source) { $0.scale = nil; $0.shift = nil; $0.other = nil }
+            }
         }
     }
 

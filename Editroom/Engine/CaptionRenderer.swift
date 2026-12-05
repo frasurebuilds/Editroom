@@ -14,11 +14,15 @@ struct CaptionLayer: Hashable {
     var shown: Int? = nil
     /// The words that start a new line; nil wraps at the frame's width.
     var breaks: [Int]? = nil
+    /// Each word's size, as a multiple of the style's; nil is all the same.
+    var scales: [Double]? = nil
+    /// The words in the style's second colour, without a shadow, when only some are; nil is all the same.
+    var others: [Bool]? = nil
     /// The font's PostScript name; nil is the system font.
     var font: String? = nil
 
     /// Drawn as captions always were: nothing set that needs more.
-    var isPlain: Bool { style.isPlain && shown == nil && breaks == nil && font == nil }
+    var isPlain: Bool { style.isPlain && shown == nil && breaks == nil && scales == nil && others == nil && font == nil }
 
     /// The caption placed on a frame of this size.
     func image(output: CGSize) -> CIImage? { CaptionRenderer.image(self, output: output) }
@@ -28,15 +32,42 @@ enum CaptionRenderer {
     /// Each caption, split by word when the word being said lights up or words appear as they're said.
     static func layers(_ blocks: [CaptionBlock], style: CaptionStyle) -> [CaptionLayer] {
         var out: [CaptionLayer] = []
-        let font = style.fontName.flatMap { $0.isEmpty ? nil : postScriptName($0, bold: style.isBold) }
+        var fonts: [String: String?] = [:]
         for b in blocks {
-            let words = b.words.map(\.text)
-            let breaks = lineStarts(b.words, lineChars: style.lineChars)
-            func layer(_ start: Double, _ end: Double, lit: Int?, shown: Int?) -> CaptionLayer {
-                CaptionLayer(start: start, end: end, words: words, lit: lit, style: style, shown: shown, breaks: breaks, font: font)
+            // The track's style, with what this caption has of its own.
+            var look = style
+            if let own = b.look {
+                if let x = own.x { look.x = x }
+                if let y = own.y { look.y = y }
             }
-            guard style.highlight || style.reveals, words.count > 1 else {
-                out.append(layer(b.start, b.end, lit: style.highlight ? 0 : nil, shown: nil))
+            // Words in the second colour; with every word in it, it's the caption's colour.
+            let tints = b.words.map(\.other)
+            var others: [Bool]?
+            if !tints.contains(false), !tints.isEmpty {
+                look.textColor = style.otherColor
+                look.shadow = nil
+            } else if tints.contains(true) {
+                others = tints
+            }
+            var font: String?
+            if let family = look.fontName, !family.isEmpty {
+                let key = "\(family)|\(look.isBold)"
+                if let known = fonts[key] { font = known } else {
+                    font = postScriptName(family, bold: look.isBold)
+                    fonts[key] = font
+                }
+            }
+            let words = b.words.map(\.text)
+            var scales: [Double]?
+            if b.words.contains(where: { ($0.scale ?? 1) != 1 }) {
+                scales = b.words.map { (look.size * ($0.scale ?? 1)).clamped(to: CaptionStyle.sizeRange) / look.size }
+            }
+            let breaks = lineStarts(b.words, lineChars: look.lineChars)
+            func layer(_ start: Double, _ end: Double, lit: Int?, shown: Int?) -> CaptionLayer {
+                CaptionLayer(start: start, end: end, words: words, lit: lit, style: look, shown: shown, breaks: breaks, scales: scales, others: others, font: font)
+            }
+            guard look.highlight || look.reveals, words.count > 1 else {
+                out.append(layer(b.start, b.end, lit: look.highlight ? 0 : nil, shown: nil))
                 continue
             }
             for (i, w) in b.words.enumerated() {
@@ -44,20 +75,20 @@ enum CaptionRenderer {
                 let start = min(i == 0 ? b.start : w.start, b.end)
                 let end = min(i + 1 < b.words.count ? b.words[i + 1].start : b.end, b.end)
                 guard end > start else { continue }
-                out.append(layer(start, end, lit: style.highlight ? i : nil, shown: style.reveals && i + 1 < words.count ? i + 1 : nil))
+                out.append(layer(start, end, lit: look.highlight ? i : nil, shown: look.reveals && i + 1 < words.count ? i + 1 : nil))
             }
         }
         return out
     }
 
-    /// The words that start a new line: where the next word would pass `lineChars`.
-    /// nil when it isn't set, and the caption wraps at the frame's width.
+    /// The words that start a new line: where a line is marked, and where the next word would pass `lineChars`.
+    /// nil when neither is in play, and the caption wraps at the frame's width.
     static func lineStarts(_ words: [CaptionBlock.Word], lineChars: Int?) -> [Int]? {
-        guard let lineChars else { return nil }
+        guard lineChars != nil || words.dropFirst().contains(where: \.newLine) else { return nil }
         var starts: [Int] = []
         var count = 0
         for (i, w) in words.enumerated() {
-            if i > 0, count + 1 + w.text.count > max(1, lineChars) {
+            if i > 0, w.newLine || (lineChars.map { count + 1 + w.text.count > max(1, $0) } ?? false) {
                 starts.append(i)
                 count = w.text.count
             } else {
@@ -108,7 +139,7 @@ enum CaptionRenderer {
         look.y = 0
         look.x = nil
         let key = Key(layer: CaptionLayer(start: 0, end: 0, words: layer.words, lit: layer.lit, style: look, shown: layer.shown,
-                                          breaks: layer.breaks, font: layer.font),
+                                          breaks: layer.breaks, scales: layer.scales, others: layer.others, font: layer.font),
                       w: Int(output.width), h: Int(output.height))
         lock.lock()
         let hit = cache[key]
@@ -196,7 +227,7 @@ enum CaptionRenderer {
         return Drawn(image: CIImage(cgImage: cg), pad: pad, text: CGSize(width: tw, height: th))
     }
 
-    /// Captions in a chosen font, or with spacing, a shadow or set lines. Words yet to be said are drawn clear, so
+    /// A caption with a font, spacing, shadow, lines or sizes of its own. Words yet to be said are drawn clear, so
     /// the ones showing never move as the rest arrive. `shrink` fits lines that would pass the frame's edges.
     private static func draw(_ layer: CaptionLayer, output: CGSize, shrink: CGFloat = 1) -> Drawn? {
         let style = layer.style, words = layer.words
@@ -208,6 +239,8 @@ enum CaptionRenderer {
             if let name = layer.font, let f = NSFont(name: name, size: size) { return f }
             return NSFont.systemFont(ofSize: size, weight: style.isBold ? .heavy : .medium)
         }
+        let scales = layer.scales ?? []
+        let biggest = CGFloat(scales.max() ?? 1)
         let para = NSMutableParagraphStyle()
         para.alignment = style.alignment == .left ? .left : style.alignment == .right ? .right : .center
         para.lineBreakMode = .byWordWrapping
@@ -221,12 +254,19 @@ enum CaptionRenderer {
         // Unbroken lines are as long as their words; otherwise they wrap inside the frame.
         let width = breaks != nil ? CGFloat(1e7) : output.width * 0.86
         let base = font(pt)
-        func text(fill: Bool) -> NSAttributedString {
+        let others = layer.others ?? []
+        // `only` draws just the words in the second colour (true) or just the rest (false), the others clear.
+        func text(fill: Bool, only: Bool? = nil) -> NSAttributedString {
             let s = NSMutableAttributedString()
+            // Where each line starts and its biggest word, when lines have a set height.
+            var lines: [(at: Int, scale: CGFloat)] = [(0, 1)]
             for (i, w) in words.enumerated() {
+                let scale = i < scales.count ? CGFloat(scales[i]) : 1
                 if i > 0 {
                     if breaks?.contains(i) == true {
-                        s.append(NSAttributedString(string: "\u{2028}", attributes: [.font: base]))
+                        // Lines of a set height are paragraphs, so each can have the room its biggest word needs.
+                        s.append(NSAttributedString(string: style.lineHeight != nil ? "\n" : "\u{2028}", attributes: [.font: base]))
+                        lines.append((s.length, 1))
                     } else {
                         // A little wider than a plain space when outlined: the outline eats into the gap.
                         var attrs: [NSAttributedString.Key: Any] = [.font: base]
@@ -234,12 +274,15 @@ enum CaptionRenderer {
                         s.append(NSAttributedString(string: " ", attributes: attrs))
                     }
                 }
-                var attrs: [NSAttributedString.Key: Any] = [.font: base]
-                if layer.shown.map({ i >= $0 }) ?? false {
+                lines[lines.count - 1].scale = max(lines[lines.count - 1].scale, scale)
+                var attrs: [NSAttributedString.Key: Any] = [.font: scale == 1 ? base : font(pt * scale)]
+                let other = i < others.count && others[i]
+                let hidden = (layer.shown.map { i >= $0 } ?? false) || (only.map { $0 != other } ?? false)
+                if hidden {
                     attrs[.foregroundColor] = NSColor.clear
                     if !fill { attrs[.strokeColor] = NSColor.clear; attrs[.strokeWidth] = 22.0 }
                 } else if fill {
-                    attrs[.foregroundColor] = ns(i == layer.lit ? style.highlightColor : style.textColor)
+                    attrs[.foregroundColor] = ns(i == layer.lit ? style.highlightColor : other ? style.otherColor : style.textColor)
                 } else {
                     attrs[.foregroundColor] = ns(style.outlineColor)
                     attrs[.strokeColor] = ns(style.outlineColor)
@@ -248,7 +291,16 @@ enum CaptionRenderer {
                 s.append(NSAttributedString(string: w, attributes: attrs))
             }
             s.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: s.length))
-            // As titles do it: the system's letter spacing, by the caption's size.
+            if let lh = style.lineHeight {
+                for (n, line) in lines.enumerated() where line.scale != 1 {
+                    let tall = para.mutableCopy() as! NSMutableParagraphStyle
+                    tall.minimumLineHeight = pt * CGFloat(lh) * line.scale
+                    tall.maximumLineHeight = tall.minimumLineHeight
+                    let end = n + 1 < lines.count ? lines[n + 1].at : s.length
+                    s.addAttribute(.paragraphStyle, value: tall, range: NSRange(location: line.at, length: end - line.at))
+                }
+            }
+            // As titles do it: the system's letter spacing, by the caption's size, so a bigger word keeps its neighbours' spacing.
             if let tracking {
                 let amount = CGFloat(tracking / 100) * pt
                 s.addAttribute(.tracking, value: amount, range: NSRange(location: 0, length: s.length))
@@ -270,8 +322,9 @@ enum CaptionRenderer {
         }
         let shadow = style.showsShadow ? style.shadow : nil
         let reach = shadow.map { CGFloat($0.blur * 1.5 + $0.distance) * k } ?? 0
-        // Room for the outline and the shadow.
-        let pad = ceil(pt * 0.3 + reach)
+        // Room for the outline, the shadow, and a bigger word standing above its line.
+        let over = max(0, biggest - CGFloat(style.lineHeight ?? Double(biggest)))
+        let pad = ceil(pt * 0.3 * biggest + reach + over * pt)
         let tw = ceil(bounds.width) + 1, th = ceil(bounds.height)
         guard let ctx = context(Int(tw + pad * 2), Int(th + pad * 2)) else { return nil }
         ctx.setLineJoin(.round)
@@ -285,9 +338,16 @@ enum CaptionRenderer {
                           color: CGColor(srgbRed: s.r, green: s.g, blue: s.b, alpha: CGFloat(shadow.opacity)))
             ctx.beginTransparencyLayer(auxiliaryInfo: nil)
         }
-        if style.outline { text(fill: false).draw(with: r, options: opts) }
-        fill.draw(with: r, options: opts)
+        let mixed = layer.others != nil
+        if style.outline { text(fill: false, only: mixed ? false : nil).draw(with: r, options: opts) }
+        (mixed ? text(fill: true, only: false) : fill).draw(with: r, options: opts)
         if shadow != nil { ctx.endTransparencyLayer() }
+        if mixed {
+            // The words in the second colour have no shadow, as a whole caption in it has none.
+            ctx.setShadow(offset: .zero, blur: 0, color: nil)
+            if style.outline { text(fill: false, only: true).draw(with: r, options: opts) }
+            text(fill: true, only: true).draw(with: r, options: opts)
+        }
         NSGraphicsContext.restoreGraphicsState()
         guard let cg = ctx.makeImage() else { return nil }
         return Drawn(image: CIImage(cgImage: cg), pad: pad, text: CGSize(width: tw, height: th))

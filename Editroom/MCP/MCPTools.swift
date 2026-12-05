@@ -91,7 +91,7 @@ enum MCPTools {
                   "around": num("The speed before and after (default 1)."),
                   "remove": ["type": "boolean", "description": "Take the clip's ramp away (its speed stays)."]],
                  required: ["clip_id"]),
-            tool("set_captions", "Set captions", "Captions from what's said: a caption track above the video shows the words of each captioned clip in short phrases, timed to the speech, and follows every trim and move of those clips. Give clip_ids to caption those clips' speech (a video's sound is its linked audio clip); with none, every clip of people talking is captioned (sound from video files and voiceover tracks, not music). Also sets the look every caption shares (font, size, colors, shadow, where they sit, how lines break, how long a caption runs), and with edit fixes captions: a misheard word, a name spelled right, or a caption taken out. remove: true takes captions off clip_ids, or removes the caption track with none. Returns the captions.",
+            tool("set_captions", "Set captions", "Captions from what's said: a caption track above the video shows the words of each captioned clip in short phrases, timed to the speech, and follows every trim and move of those clips. Give clip_ids to caption those clips' speech (a video's sound is its linked audio clip); with none, every clip of people talking is captioned (sound from video files and voiceover tracks, not music). Also sets the look every caption shares (font, size, colors, shadow, where they sit, how lines break, how long a caption runs), and with edit changes single captions and words: what a caption says and where its lines break, where one caption sits, a word drawn bigger, in the second color, or shown a little earlier or later. get_captions lists every caption with its words. remove: true takes captions off clip_ids, or removes the caption track with none. Returns the captions.",
                  ["clip_ids": ["type": "array", "items": ["type": "string"], "description": "Clips whose speech to caption (or un-caption with remove)."],
                   "remove": ["type": "boolean", "description": "Take captions off instead."],
                   "size": num("Text size, 28...400, in points for a frame 1080 pixels on its shorter side (default 64)."),
@@ -118,11 +118,21 @@ enum MCPTools {
                   "caption_chars": num("The most letters in one caption, 8...80 (default 26)."),
                   "caption_seconds": num("The longest one caption's words run, 0.5...8 (default 2.6)."),
                   "hold": num("Seconds a caption stays after its last word, until the next one starts, 0...5 (default 0)."),
+                  "alt_color": str("The second color, for words whose color is other, hex (default #161616)."),
                   "hidden": ["type": "boolean", "description": "Hide or show the caption track (hidden captions aren't exported)."],
-                  "edit": ["type": "array", "description": "Captions to change, each found by a timeline time inside it (as set_captions or get_project return them): the words it should say, or \"\" to take it out. The caption keeps its time.",
-                           "items": ["type": "object", "properties": ["at": ["type": "number", "description": "Timeline seconds inside the caption."],
-                                                                     "text": ["type": "string", "description": "What it should say."]],
-                                     "required": ["at", "text"]]]]),
+                  "edit": ["type": "array", "description": "Changes to single captions and words, made in order, each on the captions as the ones before it left them. A caption is found by id (from get_captions) or by at, a timeline time inside it: text sets what it says (\"\" takes it out; it keeps its time; a line break in it starts a new line), look sets where it alone sits. A word is found by clip_id and source (its seconds in the file, from get_captions): scale, shift and color.",
+                           "items": ["type": "object", "properties": ["id": ["type": "string", "description": "A caption's id."],
+                                                                     "at": ["type": "number", "description": "Timeline seconds inside the caption."],
+                                                                     "text": ["type": "string", "description": "What the caption should say."],
+                                                                     "look": ["type": "object", "description": "How this caption differs from the rest: where it sits, x (0...1 across) and y (0...1 down). reset: true puts it back where the rest are. Leave out what shouldn't change."],
+                                                                     "clip_id": ["type": "string", "description": "The captioned sound clip a word is in."],
+                                                                     "source": ["type": "number", "description": "The word's start in its file, in seconds."],
+                                                                     "scale": ["type": "number", "description": "The word drawn this many times the caption's size, 0.5...3 (1 is normal)."],
+                                                                     "shift": ["type": "number", "description": "Timeline seconds the word appears later (or earlier, if negative), -1...1 (0 is as said)."],
+                                                                     "color": ["type": "string", "description": "The word's color: main (the default) or other (the alt_color, no shadow)."]]]]]),
+            tool("get_captions", "Get captions", "Every caption on the caption track: its id, clip, times, lines, how it looks if that differs from the rest, and each word with its timeline start and its seconds in the file (what set_captions' edit takes as source), plus any scale, shift or color set on it. Also the look all captions share.",
+                 ["from": num("Only captions ending after this timeline time."), "to": num("Only captions starting before this timeline time."),
+                  "limit": num("How many at most (default 200).")], readOnly: true),
             tool("split_clip", "Split clip", "Cuts a clip (and its linked clip) in two with the blade. Returns the new right-hand pieces.", ["clip_id": str("A clip's id."), "at": num("Timeline time inside the clip.")], required: ["clip_id", "at"]),
             tool("delete_clips", "Delete clips", "Deletes clips and anything linked to them.", ["clip_ids": ["type": "array", "items": ["type": "string"]], "ripple": ["type": "boolean", "description": "Close the gap left behind (default false)."]], required: ["clip_ids"]),
             tool("set_grade", "Color", "The Color effect (look, exposure, contrast, saturation, temperature, wheels) for video and photo clips; titles and solids have their own color. Leave out what shouldn't change.",
@@ -397,32 +407,77 @@ enum MCPTools {
             for c in p.clips where targets.contains(c.id) {
                 if let id = c.assetID, let url = model.media.soundURL(id) { _ = await Transcripts.shared.ready(url) }
             }
-            // Captions to fix, found on the captions as they'll be once these clips are captioned and look as asked.
+            // Worked out on a copy first: the captions as they'll be once these clips are captioned and look as
+            // asked, then each edit on the captions the ones before it left.
             let restyle = try captionStyleChange(args)
             var after = p
             after.addCaptions(targets)
             if after.captions != nil { restyle(&after.captions!.style) }
-            let shown = CaptionLayout.blocks(after) { model.media.transcript($0.id) }
-            var fixes: [(CaptionBlock, String)] = []
-            for e in args["edit"] as? [[String: Any]] ?? [] {
-                guard let at = double(e["at"]), let text = e["text"] as? String else {
-                    throw MCPToolError("Each edit needs at (timeline seconds) and text.")
-                }
-                let near = shown.first { at >= $0.start && at < $0.end }
-                    ?? shown.min { abs(($0.start + $0.end) / 2 - at) < abs(($1.start + $1.end) / 2 - at) }.flatMap { b in
-                        at >= b.start - 0.5 && at < b.end + 0.5 ? b : nil
+            let edits = args["edit"] as? [[String: Any]] ?? []
+            for e in edits {
+                let shown = CaptionLayout.blocks(after) { model.media.transcript($0.id) }
+                if e["source"] != nil || e["scale"] != nil || e["shift"] != nil || e["color"] != nil {
+                    guard let clip = (e["clip_id"] as? String).flatMap(UUID.init(uuidString:)).flatMap({ id in after.clips.first { $0.id == id } }),
+                          let asset = clip.assetID, clip.captioned == true, let source = double(e["source"]) else {
+                        throw MCPToolError("A word's scale, shift or color needs clip_id (a captioned sound clip) and source (the word's seconds in its file, from get_captions).")
                     }
-                guard let b = near else { throw MCPToolError("No caption at \(String(format: "%.2f", at))s.") }
-                fixes.append((b, text))
+                    let words = shown.filter { $0.clipID == clip.id }.flatMap(\.words)
+                    guard let w = words.first(where: { $0.covers.contains { abs($0 - source) < CaptionLayout.markNear } }) else {
+                        throw MCPToolError("No captioned word at \(String(format: "%.2f", source))s of that clip's file.")
+                    }
+                    let heard = model.media.transcript(asset)?.words.first { abs($0.start - w.source) < CaptionLayout.markNear }?.text
+                    let scale = double(e["scale"]), shift = double(e["shift"])
+                    let color = e["color"] as? String
+                    if let color, !["main", "other"].contains(color) { throw MCPToolError("color is main or other.") }
+                    after.setCaptionMark(asset, at: w.source, text: heard) { m in
+                        if let scale { m.scale = scale }
+                        if let shift { m.shift = shift }
+                        if let color { m.other = color == "other" }
+                    }
+                    continue
+                }
+                var found: CaptionBlock?
+                if let id = e["id"] as? String {
+                    found = shown.first { $0.id == id }
+                    if found == nil { throw MCPToolError("No caption with that id: get_captions gives them as they are now.") }
+                } else if let at = double(e["at"]) {
+                    found = shown.first { at >= $0.start && at < $0.end }
+                        ?? shown.min { abs(($0.start + $0.end) / 2 - at) < abs(($1.start + $1.end) / 2 - at) }.flatMap { b in
+                            at >= b.start - 0.5 && at < b.end + 0.5 ? b : nil
+                        }
+                    if found == nil { throw MCPToolError("No caption at \(String(format: "%.2f", at))s.") }
+                }
+                let text = e["text"] as? String, look = e["look"] as? [String: Any]
+                guard let b = found, text != nil || look != nil else {
+                    throw MCPToolError("Each edit needs a caption (id, or at in timeline seconds) with text or look, or a word (clip_id and source) with scale, shift or color.")
+                }
+                if let look {
+                    after.setCaptionLook(b, next: CaptionLayout.following(b, in: shown)) { l in
+                        if look["reset"] as? Bool == true { l = CaptionLook() }
+                        if let v = double(look["x"]) { l.x = v }
+                        if let v = double(look["y"]) { l.y = v }
+                    }
+                }
+                if let text { after.setCaptionText(b, to: text) }
             }
             let hidden = args["hidden"] as? Bool
+            let fixes = after.captionFixes, marks = after.captionMarks
             try await perform([.change(targets.first, "Captions") { proj in
                 proj.addCaptions(targets)
                 if proj.captions != nil { restyle(&proj.captions!.style) }
                 if let hidden { proj.captions?.hidden = hidden }
-                for (b, text) in fixes { proj.setCaptionText(b, to: text) }
+                if !edits.isEmpty {
+                    proj.captionFixes = fixes
+                    proj.captionMarks = marks
+                }
             }], model, who, draft)
             return json(["captions": captionsJSON(draft?.project ?? model.project, model)])
+
+        case "get_captions":
+            guard p.captions != nil else { return json(["captions": NSNull(), "note": "There's no caption track: set_captions makes one."]) }
+            let from = double(args["from"]) ?? -.infinity, to = double(args["to"]) ?? .infinity
+            let limit = Int(double(args["limit"]) ?? 200).clamped(to: 1...2000)
+            return json(captionsJSON(p, model, from: from, to: to, limit: limit, words: true))
 
         case "set_speed_ramp":
             let c = try clipArg(args, p)
@@ -920,14 +975,45 @@ enum MCPTools {
     }
 
     /// The caption track and its captions, as set_captions returns them.
-    @MainActor private static func captionsJSON(_ p: Project, _ model: EditorModel) -> Any {
+    @MainActor private static func captionsJSON(_ p: Project, _ model: EditorModel, from: Double = -.infinity, to: Double = .infinity,
+                                                limit: Int = 60, words: Bool = false) -> Any {
         guard let track = p.captions else { return NSNull() }
-        let blocks = CaptionLayout.blocks(p) { model.media.transcript($0.id) }
+        let all = CaptionLayout.blocks(p) { model.media.transcript($0.id) }
+        let blocks = all.filter { $0.end > from && $0.start < to }
         var out = captionStyleJSON(track.style)
         out["hidden"] = track.hidden
         out["clip_ids"] = p.captionedClips.map(\.id.uuidString)
-        out["count"] = blocks.count
-        out["captions"] = blocks.prefix(60).map { ["start": round3($0.start), "end": round3($0.end), "text": $0.text] }
+        out["count"] = all.count
+        out["captions"] = blocks.prefix(limit).map { b -> [String: Any] in
+            var d: [String: Any] = ["id": b.id, "start": round3(b.start), "end": round3(b.end), "text": b.text]
+            guard words else { return d }
+            d["clip_id"] = b.clipID.uuidString
+            // Lines as they're broken by the words; one line here is wrapped to the frame when it's drawn.
+            let starts = CaptionRenderer.lineStarts(b.words, lineChars: track.style.lineChars) ?? []
+            var lines: [[String]] = [[]]
+            for (i, w) in b.words.enumerated() {
+                if starts.contains(i) { lines.append([]) }
+                lines[lines.count - 1].append(w.text)
+            }
+            d["lines"] = lines.map { $0.joined(separator: " ") }
+            if let l = b.look, !l.isEmpty {
+                var look: [String: Any] = [:]
+                if let v = l.x { look["x"] = round3(v) }
+                if let v = l.y { look["y"] = round3(v) }
+                d["look"] = look
+            }
+            d["words"] = b.words.map { w -> [String: Any] in
+                var word: [String: Any] = ["text": w.text, "start": round3(w.start), "source": round3(w.source)]
+                if let m = p.captionMark(b.assetID, at: w.source) {
+                    if let s = m.scale { word["scale"] = round3(s) }
+                    if let s = m.shift { word["shift"] = round3(s) }
+                    if m.other == true { word["color"] = "other" }
+                }
+                return word
+            }
+            return d
+        }
+        if blocks.count > limit { out["note"] = "\(blocks.count - limit) more: ask with from, to or a higher limit." }
         return out
     }
 
@@ -950,6 +1036,7 @@ enum MCPTools {
         if let v = s.phraseChars { d["caption_chars"] = v }
         if let v = s.phraseSeconds { d["caption_seconds"] = round3(v) }
         if s.stays > 0 { d["hold"] = round3(s.stays) }
+        if let v = s.altColor { d["alt_color"] = hex(v) }
         return d
     }
 
@@ -972,6 +1059,7 @@ enum MCPTools {
         if let c = try colorArg(args["highlight_color"]) { steps.append { $0.highlightColor = c } }
         if let v = args["outline"] as? Bool { steps.append { $0.outline = v } }
         if let c = try colorArg(args["outline_color"]) { steps.append { $0.outlineColor = c } }
+        if let c = try colorArg(args["alt_color"]) { steps.append { $0.altColor = c } }
         let color = try colorArg(args["shadow_color"]), opacity = double(args["shadow_opacity"]), blur = double(args["shadow_blur"])
         let distance = double(args["shadow_distance"]), angle = double(args["shadow_angle"]), on = args["shadow"] as? Bool
         if on != nil || color != nil || opacity != nil || blur != nil || distance != nil || angle != nil {

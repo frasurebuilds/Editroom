@@ -342,6 +342,7 @@ final class PlaybackEngine {
         h.combine(project.captions)
         if let cap = project.captions, !cap.hidden {
             h.combine(project.captionFixes)
+            h.combine(project.captionMarks)
             for c in project.captionedClips {
                 h.combine(c.id); h.combine(c.start); h.combine(c.duration); h.combine(c.sourceStart)
                 h.combine(c.speed); h.combine(c.ramp); h.combine(c.reversed)

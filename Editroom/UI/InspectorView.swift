@@ -13,6 +13,9 @@ struct InspectorView: View {
     @State private var hueRange = HueSaturation.Range.master
     /// A section just added from the + (by its title): the Inspector scrolls to it, so it's never added out of view.
     @State private var reveal: String?
+    /// The words picked in the Caption section, each the caption's id and the word's place in it; and the one a Shift-click runs from.
+    @State private var captionWords: Set<String> = []
+    @State private var captionAnchor: Int?
     @State private var rampOrigin: [Clip]?
     /// Where the playhead was before a ramp dot's drag moved it to the dot; put back when the drag ends.
     @State private var rampPlayhead: Double?
@@ -44,6 +47,9 @@ struct InspectorView: View {
                 // Add effect: one video, photo or solid picked.
                 // + and ⋯ together, close like a small toolbar.
                 HStack(spacing: 2) {
+                    if clips.isEmpty, showsCaptions, let b = pickedCaption {
+                        captionHeaderButtons(b)
+                    }
                     let visual = clips.filter { $0.kind != .audio }, sound = clips.filter { $0.kind == .audio }
                     let pictures = !visual.isEmpty && visual.allSatisfy(\.isTransformable)
                     if pictures || !sound.isEmpty { addEffectButton(pictures ? visual : [], sound: sound) }
@@ -126,16 +132,10 @@ struct InspectorView: View {
         let picked = blocks.filter { model.captionSelection.contains($0.id) }
         if let track = model.project.captions {
             if picked.count == 1, let b = picked.first {
-                InspectorSection("Caption") {
-                    CaptionTextField(model: model, block: b)
-                    Text("Corrections apply wherever this clip is used. Delete removes these words from the captions.")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(Theme.textFaint)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                captionOwnSection(b, style: track.style)
             }
             let done: (Bool) -> Void = { if !$0 { model.commitLive() } }
-            InspectorSection("Style") {
+            InspectorSection("All Captions") {
                 titleRow("Font", icon: "textformat") {
                     FontPicker(selection: track.style.fontName ?? "") { family in
                         model.setCaptionStyle { $0.fontName = family.isEmpty ? nil : family }
@@ -284,6 +284,119 @@ struct InspectorView: View {
             Spacer()
             ColorField(color: color) { c in model.setCaptionStyle(live: true, settles: true) { set(&$0, c) } }
                 .dimmedWell(on == false)
+        }
+    }
+
+    /// The one caption picked, which the header's + and ⋯ are for.
+    private var pickedCaption: CaptionBlock? {
+        guard model.captionSelection.count == 1, let id = model.captionSelection.first else { return nil }
+        return model.captionBlocks.first { $0.id == id }
+    }
+
+    /// The header's ⋯ for one caption: puts it back as the rest are.
+    private func captionHeaderButtons(_ b: CaptionBlock) -> some View {
+        let styled = b.words.contains { model.project.captionMark(b.assetID, at: $0.source)?.isStyled == true }
+        return HeaderMenuButton(help: "Caption options", items: [
+            .init(title: "Reset This Caption", enabled: b.look != nil || styled) {
+                InspectorSectionState.discardFocus()
+                model.resetCaption(b.id)
+                captionWords = []
+            },
+        ])
+    }
+
+    /// The picked caption: its words to retype. It's moved by dragging it in the viewer.
+    @ViewBuilder private func captionOwnSection(_ b: CaptionBlock, style: CaptionStyle) -> some View {
+        let done: (Bool) -> Void = { if !$0 { model.commitLive() } }
+        InspectorSection("This Caption",
+                         menu: SectionMenu(reset: b.look == nil ? nil : { model.setCaptionLook(b.id) { $0 = CaptionLook() } }, resettable: true),
+                         marked: b.look != nil) {
+            CaptionTextField(model: model, block: b)
+                .help("Corrections apply wherever this clip is used. Delete removes these words from the captions.")
+        }
+        captionWordSection(b, style: style, done: done)
+    }
+
+    /// The picked caption's words to pick, a row to each line, with their size, colour and timing: for the
+    /// words picked, or for every word with none picked. Folded until it's wanted.
+    @ViewBuilder private func captionWordSection(_ b: CaptionBlock, style: CaptionStyle, done: @escaping (Bool) -> Void) -> some View {
+        let picked = b.words.indices.filter { captionWords.contains("\(b.id)#\($0)") }
+        // The lines as they're drawn, each the places of its words.
+        let starts = Set(CaptionRenderer.lineStarts(b.words, lineChars: style.lineChars) ?? [])
+        let lines: [[Int]] = b.words.indices.reduce(into: []) { out, i in
+            if i == 0 || starts.contains(i) { out.append([i]) } else { out[out.count - 1].append(i) }
+        }
+        let pick: ([Int]) -> Void = { some in
+            captionWords = Set(some.map { "\(b.id)#\($0)" })
+            captionAnchor = some.first
+        }
+        let styled = b.words.map { model.project.captionMark(b.assetID, at: $0.source)?.isStyled == true }
+        // With none picked, every word.
+        let words = picked.isEmpty ? b.words : picked.map { b.words[$0] }
+        let mark = words.first.flatMap { model.project.captionMark(b.assetID, at: $0.source) }
+        let changed = picked.isEmpty ? styled.contains(true) : picked.contains { styled[$0] }
+        let clear: (inout CaptionMark) -> Void = { $0.scale = nil; $0.shift = nil; $0.other = nil }
+        InspectorSection("Word Style",
+                         menu: SectionMenu(reset: changed ? { model.setCaptionWords(b, words, clear) } : nil, resettable: true),
+                         collapsedByDefault: true, marked: styled.contains(true),
+                         status: picked.isEmpty ? nil : AnyView(Text(picked.count == 1 ? "· 1 word" : "· \(picked.count) words")
+                            .font(.system(size: 10.5)))) {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(lines.indices, id: \.self) { n in
+                    HStack(alignment: .top, spacing: 4) {
+                        if lines.count > 1 {
+                            CaptionLineHandle(number: n + 1, on: !picked.isEmpty && picked == lines[n]) {
+                                pick(picked == lines[n] ? [] : lines[n])
+                            }
+                        }
+                        WordFlow(spacing: 4) {
+                            ForEach(lines[n], id: \.self) { i in
+                                CaptionWordChip(text: b.words[i].text, on: picked.contains(i), marked: styled[i]) {
+                                    let keys = NSEvent.modifierFlags
+                                    if keys.contains(.shift), let from = captionAnchor, from < b.words.count, !picked.isEmpty {
+                                        captionWords = Set((min(from, i)...max(from, i)).map { "\(b.id)#\($0)" })
+                                    } else if keys.contains(.command) {
+                                        var some = Set(picked)
+                                        if some.contains(i) { some.remove(i) } else { some.insert(i) }
+                                        captionWords = Set(some.map { "\(b.id)#\($0)" })
+                                        captionAnchor = i
+                                    } else {
+                                        pick(picked == [i] ? [] : [i])
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .help("Click a word to pick it, or a line's number for the line. Shift-click picks up to a word, Command-click adds or removes one.")
+            ParamRow(icon: .symbol("textformat.size"), label: "Size", value: (mark?.scale ?? 1) * 100, range: 50...300,
+                     logarithmic: true,
+                     format: { "\(Int($0.rounded()))%" },
+                     onEditing: done,
+                     onChange: { v in model.setCaptionWords(b, words, live: true) { $0.scale = (v / 5).rounded() * 5 / 100 } })
+            // Laid out as Word highlight and Outline are: the name, an eye to switch it on, then its colour.
+            let tinted = mark?.other == true
+            HStack(spacing: 8) {
+                RowIconView(icon: .symbol("paintpalette"))
+                    .foregroundStyle(tinted ? Theme.textDim : Theme.textFaint)
+                    .frame(width: 18)
+                Text("Color")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(tinted ? Theme.text : Theme.textFaint)
+                CaptionEye(on: tinted) { model.setCaptionWords(b, words) { $0.other = !tinted } }
+                    .padding(.leading, -4)
+                Spacer()
+                // One colour for every caption, so it's set here where it's used.
+                ColorField(color: style.otherColor) { c in model.setCaptionStyle(live: true, settles: true) { $0.altColor = c } }
+                    .dimmedWell(!tinted)
+            }
+            .help("Gives the words a color of their own. It's one color for every caption.")
+            ParamRow(icon: .symbol("clock.arrow.2.circlepath"), label: "Shift", value: mark?.shift ?? 0, range: CaptionMark.shiftRange, step: 0.01,
+                     format: { abs($0) < 0.005 ? "0 s" : String(format: "%+.2f s", $0) },
+                     onEditing: done,
+                     onChange: { v in model.setCaptionWords(b, words, live: true) { $0.shift = (v * 100).rounded() / 100 } })
+                .help("Shows the words sooner or later than they're said, never out of order")
         }
     }
 
@@ -2146,6 +2259,39 @@ private struct ClipPropertiesMenu: View {
     }
 }
 
+/// ⋯ at the top right of the Inspector for a caption, drawn as a clip's is.
+private struct HeaderMenuButton: View {
+    struct Item {
+        let title: String
+        var enabled = true
+        let action: () -> Void
+    }
+    let help: String
+    let items: [Item]
+    @State private var hovering = false
+
+    var body: some View {
+        Menu {
+            ForEach(items.indices, id: \.self) { i in Button(items[i].title, action: items[i].action).disabled(!items[i].enabled) }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 11.5, weight: .bold))
+                .rotationEffect(.degrees(90))
+                .foregroundStyle(hovering ? Theme.text : Theme.textDim)
+                .frame(width: 24, height: 24)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Theme.ink.opacity(hovering ? 0.1 : 0)))
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovering)
+        .help(help)
+    }
+}
+
 /// Add effect: a quiet + at the top right of the Inspector, with what isn't on the clip yet.
 private struct AddEffectButton: View {
     var grade: (() -> Void)? = nil
@@ -2229,6 +2375,90 @@ private struct TitleTextBox: View {
             .frame(height: 68)
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.field))
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.text.opacity(focused ? 0.85 : 0)))
+    }
+}
+
+/// Lays views out in rows, left to right, starting a new row when one is full.
+private struct WordFlow: Layout {
+    var spacing: CGFloat = 4
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? .infinity
+        let rows = place(subviews, width: width)
+        return CGSize(width: width == .infinity ? rows.width : width, height: rows.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for (view, at) in zip(subviews, place(subviews, width: bounds.width).points) {
+            view.place(at: CGPoint(x: bounds.minX + at.x, y: bounds.minY + at.y), anchor: .topLeading, proposal: .unspecified)
+        }
+    }
+
+    private func place(_ subviews: Subviews, width: CGFloat) -> (points: [CGPoint], width: CGFloat, height: CGFloat) {
+        var points: [CGPoint] = []
+        var x: CGFloat = 0, y: CGFloat = 0, row: CGFloat = 0, widest: CGFloat = 0
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > 0, x + size.width > width {
+                x = 0
+                y += row + spacing
+                row = 0
+            }
+            points.append(CGPoint(x: x, y: y))
+            x += size.width + spacing
+            row = max(row, size.height)
+            widest = max(widest, x - spacing)
+        }
+        return (points, widest, y + row)
+    }
+}
+
+/// A line's number beside its words: picks the line.
+private struct CaptionLineHandle: View {
+    let number: Int
+    let on: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Text("\(number)")
+                .font(.system(size: 10, weight: on ? .semibold : .regular).monospacedDigit())
+                .foregroundStyle(on || hovering ? Theme.text : Theme.textFaint)
+                .frame(width: 16, height: 22)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(on ? Theme.ink.opacity(0.14) : (hovering ? Theme.hover : .clear)))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+    }
+}
+
+/// One word of the picked caption, to pick in turn. Picked, it's filled as a prominent button is.
+private struct CaptionWordChip: View {
+    let text: String
+    let on: Bool
+    /// Its size, colour or timing is its own: a dot in its corner, picked or not, so it shows at a glance.
+    let marked: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(text)
+                .font(.system(size: 11))
+                .foregroundStyle(on ? Theme.onText : Theme.text)
+                .lineLimit(1)
+                .padding(.horizontal, 7)
+                .frame(height: 22)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(on ? Theme.text : hovering ? Theme.hover : Theme.field))
+                .overlay(alignment: .topTrailing) {
+                    Circle().fill(Theme.accent).frame(width: 4, height: 4).padding(3).opacity(marked ? 1 : 0)
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
     }
 }
 
@@ -3802,19 +4032,24 @@ private struct CaptionTextField: View {
     @FocusState private var focused: Bool
 
     var body: some View {
-        TextField("", text: $text, axis: .vertical)
-            .textFieldStyle(.plain)
+        // Return starts a line, as in a title's words; Command-Return or a click elsewhere ends the typing.
+        TextEditor(text: $text)
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(Theme.text)
-            .lineLimit(1...4)
+            .scrollContentBackground(.hidden)
             .focused($focused)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 7)
+            .padding(6)
+            .frame(height: 68)
+            .onKeyPress(.return, phases: .down) { press in
+                guard press.modifiers.contains(.command) else { return .ignored }
+                focused = false
+                return .handled
+            }
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.field))
             // Outlined while typing in it, like the other fields.
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.text.opacity(focused ? 0.85 : 0)))
-            .onAppear { text = block.text; takeRequest() }
-            .onChange(of: block) { _, b in if !focused { text = b.text } }
+            .onAppear { text = block.lines; takeRequest() }
+            .onChange(of: block) { _, b in if !focused { text = b.lines } }
             .onChange(of: model.captionEditRequest) { _, _ in takeRequest() }
             // Shown in the viewer as it's typed (the playhead goes to the caption if it's elsewhere).
             .onChange(of: text) { _, t in
@@ -3829,11 +4064,10 @@ private struct CaptionTextField: View {
                     commit()
                 }
             }
-            .onSubmit { focused = false }
             .onExitCommand {
                 cancelled = true
                 model.discardLive()
-                text = block.text
+                text = block.lines
                 focused = false
             }
     }

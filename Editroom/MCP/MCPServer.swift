@@ -344,6 +344,7 @@ enum MCPHandler {
         case "note_media": return on("taking notes on", asset())
         case "analyze_media": return on("studying", asset())
         case "get_transcript": return on("reading what’s said in", asset())
+        case "get_captions": return "reading the captions"
         case "get_frame": return asset().map { "checking a frame of \($0)" } ?? "checking a frame"
         case "search_media":
             if let q = quoted("said") { return "searching for \(q)" }

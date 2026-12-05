@@ -3554,6 +3554,7 @@ enum SelfTest {
             ok = ok && good
         }
         ok = captionStyle(video) && ok
+        ok = captionMarks(video) && ok
         log(ok ? "SELFTEST OK" : "SELFTEST FAIL")
     }
 }
