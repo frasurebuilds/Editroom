@@ -283,6 +283,58 @@ extension SelfTest {
                    "presets=\(presets) idle=\(idle) added=\(added) full=\(full) fixed=\(fixed) remove=\(stays)/\(goes) labels=\(labels) picked=\(picked) kept=\(kept) undo=\(onAgain)/\(gone) drag=\(dragged)/\(oneStep) names=\(names) closes=\(closes)")
         }
 
+        // Agents: presets and bands on a track and on the whole mix, reported back, refused where they should be.
+        do {
+            let m = EditorModel()
+            func call(_ name: String, _ args: [String: Any], draft: MCPDraft? = nil) async -> ([String: Any]?, String?) {
+                do {
+                    let out = try await MCPTools.call(name, args, model: m, client: nil, draft: draft)
+                    let text = out.first?["text"] as? String ?? ""
+                    return ((try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any], nil)
+                } catch {
+                    return (nil, (error as? MCPToolError)?.message ?? "\(error)")
+                }
+            }
+            func eq(_ r: [String: Any]?, _ key: String = "equalizer") -> [String: Any]? { r?[key] as? [String: Any] }
+            let r1 = await call("set_track", ["track": "A1", "equalizer": ["preset": "voice"]]).0
+            let preset = eq(r1)?["preset"] as? String == "voice" && eq(r1)?["on"] as? Bool == true && m.project.audioTracks[0].eq?.preset == .voice
+            let bands: [[String: Any]] = [["hz": 100, "db": 3], ["hz": 400.0, "db": -2.0, "q": 2.0], ["hz": 2000, "db": 1.5], ["hz": 8000, "db": -4], ["hz": 1000, "db": 6, "q": 5]]
+            let r2 = await call("set_track", ["track": "A2", "equalizer": ["cut_rumble": true, "bands": bands]]).0
+            let a2 = m.project.audioTracks[1].eq
+            let custom = a2?.on == true && a2?.cutRumble == true && a2?.bands == [Band(100, 3, 0.7), Band(400, -2, 2), Band(2000, 1.5, 1), Band(8000, -4, 0.7), Band(1000, 6, 5)]
+                && eq(r2)?["preset"] as? String == "custom"
+                && (eq(r2)?["bands"] as? [[String: Any]])?.compactMap { $0["shape"] as? String } == ["low_shelf", "bell", "bell", "high_shelf", "bell"]
+            m.undo()
+            let oneStep = m.project.audioTracks[1].eq == nil && m.project.audioTracks[0].eq?.preset == .voice
+            let video = await call("set_track", ["track": "V1", "equalizer": ["preset": "voice"]]).1 == "Only audio tracks have an equalizer."
+            let wrong = await call("set_track", ["track": "A1", "equalizer": ["preset": "loud"]]).1?.hasPrefix("preset is none") == true
+            let few = await call("set_track", ["track": "A1", "equalizer": ["bands": Array(bands.prefix(3))]]).1?.hasPrefix("bands is 4 to 8") == true
+            let empty = await call("set_track", ["track": "A1", "equalizer": [String: Any]()]).1?.hasPrefix("equalizer needs") == true
+            let refused = video && wrong && few && empty && m.project.audioTracks[0].eq?.preset == .voice
+            let size = (m.project.width, m.project.height)
+            let r3 = await call("set_sequence", ["output_equalizer": ["preset": "warm"]]).0
+            let whole = m.project.outputEQ?.preset == .warm && !m.project.settingsLocked && size == (m.project.width, m.project.height)
+                && eq(r3, "output_equalizer")?["preset"] as? String == "warm"
+            let seen = await call("get_project", [:]).0
+            let a1 = (seen?["tracks"] as? [[String: Any]])?.first { $0["name"] as? String == "A1" }
+            let told = eq(a1)?["preset"] as? String == "voice" && eq(seen?["sequence"] as? [String: Any], "output_equalizer")?["preset"] as? String == "warm"
+                && (seen?["tracks"] as? [[String: Any]])?.first { $0["name"] as? String == "A2" }?["equalizer"] == nil
+            _ = await call("set_sequence", ["output_equalizer": ["on": false]])
+            let off = m.project.outputEQ?.on == false && m.project.outputEQ?.preset == .warm
+            _ = await call("set_sequence", ["output_equalizer": ["preset": "none"]])
+            let removed = m.project.outputEQ == nil
+            m.undo()
+            let undone = m.project.outputEQ?.on == false
+            // In a draft the equalizer alone doesn't pin the frame size and rate.
+            let draft = MCPDraft.open(m.project)
+            _ = await call("set_sequence", ["output_equalizer": ["preset": "bright"]], draft: draft)
+            _ = await call("set_track", ["track": "A2", "equalizer": ["preset": "phone", "on": false]], draft: draft)
+            let drafted = draft.project.outputEQ?.preset == .bright && !draft.project.settingsLocked && draft.project.audioTracks[1].eq?.preset == .phone
+                && draft.project.audioTracks[1].eq?.on == false && m.project.outputEQ?.on == false
+            report("EQ MCP", preset && custom && oneStep && refused && whole && told && off && removed && undone && drafted,
+                   "preset=\(preset) custom=\(custom) oneStep=\(oneStep) refused=\(video)/\(wrong)/\(few)/\(empty) whole=\(whole) told=\(told) off=\(off) removed=\(removed) undone=\(undone) draft=\(drafted)")
+        }
+
         // The panel's moving picture of the sound: a tone reads at its own level and frequency, each moment is kept
         // for when it's heard, an equalizer's cut shows, and a seek starts it again.
         do {

@@ -36,6 +36,7 @@ Download the latest release from [GitHub Releases](https://github.com/robbietilt
 ### Audio
 - Cut to the beat: cuts land on the beat of your music automatically
 - Solo, mute and set levels per track, with meters and waveforms
+- Equalizer on any track and on the whole mix: pick Voice, Music Bed, Phone, Warm or Bright, or shape your own
 - Even out audio levels across clips
 
 ### Export

@@ -52,6 +52,68 @@ enum MCPTools {
     private static func num(_ d: String) -> [String: Any] { ["type": "number", "description": d] }
     private static func str(_ d: String) -> [String: Any] { ["type": "string", "description": d] }
 
+    /// An equalizer, as set_track and set_sequence take it.
+    private static func equalizer(_ whose: String) -> [String: Any] {
+        ["type": "object",
+         "description": "\(whose) equalizer. Give a preset, or build one: changing anything switches it on. Leave out what shouldn't change.",
+         "properties": [
+            "preset": ["type": "string", "enum": ["none"] + Equalizer.Preset.allCases.map(\.key), "description": "A ready-made sound; none takes the equalizer off."],
+            "on": ["type": "boolean", "description": "false leaves the sound alone and keeps the settings."],
+            "cut_rumble": ["type": "boolean", "description": "Takes out the rumble below 80 Hz."],
+            "bands": ["type": "array", "description": "4 to 8 bands, replacing the ones there. The first is a low shelf, the fourth a high shelf, the others bells.",
+                      "items": ["type": "object", "properties": ["hz": num("30...16000."), "db": num("-12...12; 0 leaves the band out."),
+                                                                 "q": num("How narrow, 0.3...6: higher is narrower (default 1; 0.7 for the shelves).")],
+                                "required": ["hz", "db"]] as [String: Any]] as [String: Any],
+         ] as [String: Any]]
+    }
+
+    /// What an equalizer argument does to the equalizer that's there (nil: none). Nil when the argument wasn't given.
+    private static func equalizerChange(_ v: Any?, _ key: String) throws -> ((Equalizer?) -> Equalizer?)? {
+        guard let v, !(v is NSNull) else { return nil }
+        guard let o = v as? [String: Any] else { throw MCPToolError("\(key) is an object with preset, on, cut_rumble or bands.") }
+        var preset: Equalizer.Preset?
+        var none = false
+        if let name = o["preset"] as? String {
+            if name == "none" {
+                none = true
+            } else if let found = Equalizer.Preset.allCases.first(where: { $0.key == name }) {
+                preset = found
+            } else {
+                throw MCPToolError("preset is none, \(Equalizer.Preset.allCases.map(\.key).joined(separator: ", ")).")
+            }
+        }
+        let on = o["on"] as? Bool, rumble = o["cut_rumble"] as? Bool
+        var bands: [Equalizer.Band]?
+        if let given = o["bands"] {
+            guard let list = given as? [[String: Any]], Equalizer.bandRange.contains(list.count) else {
+                throw MCPToolError("bands is 4 to 8 bands, each with hz and db.")
+            }
+            bands = try list.enumerated().map { i, b in
+                guard let hz = double(b["hz"]), let db = double(b["db"]) else { throw MCPToolError("Each band needs hz and db.") }
+                return Equalizer.Band(hz, db, double(b["q"]) ?? (Equalizer.shape(i) == .bell ? 1 : 0.7))
+            }
+        }
+        guard none || preset != nil || on != nil || rumble != nil || bands != nil else {
+            throw MCPToolError("\(key) needs preset, on, cut_rumble or bands.")
+        }
+        return { old in
+            if none, on == nil, rumble == nil, bands == nil { return nil }
+            var e = none ? Equalizer() : (preset?.equalizer ?? old ?? Equalizer())
+            e.on = on ?? true
+            if let rumble { e.cutRumble = rumble }
+            if let bands { e.bands = bands }
+            return e
+        }
+    }
+
+    private static func equalizerJSON(_ e: Equalizer) -> [String: Any] {
+        ["on": e.on, "preset": e.preset?.key ?? "custom", "cut_rumble": e.cutRumble,
+         "bands": e.bands.enumerated().map { i, b in
+             ["hz": round3(b.hz), "db": round3(b.db), "q": round3(b.q),
+              "shape": Equalizer.shape(i) == .lowShelf ? "low_shelf" : Equalizer.shape(i) == .highShelf ? "high_shelf" : "bell"] as [String: Any]
+         }]
+    }
+
     static var definitions: [[String: Any]] {
         [
             tool("get_project", "Get project", "The sequence (size, frame rate, length), tracks, and every clip with its id, track, times, source, grade, sound and transition.", readOnly: true),
@@ -116,7 +178,7 @@ enum MCPTools {
             tool("set_audio", "Set level and fades", "A clip's sound level, and its fades: a sound clip's fade its sound, a video, photo, title or solid's fade its picture (in from black, out to black).", ["clip_id": str("A clip's id."), "gain_db": num("Sound level in dB, -60...12."), "fade_in": num("Seconds."), "fade_out": num("Seconds.")], required: ["clip_id"]),
             tool("set_transition", "Set transition", "A transition into a clip from the clip that ends where it starts on the same track.", ["clip_id": str("The later clip's id."), "kind": ["type": "string", "enum": ["dissolve", "dipToBlack", "wipe", "none"]], "duration": num("Seconds (default 0.5).")], required: ["clip_id", "kind"]),
             tool("add_track", "Add track", "Adds an empty track on top of the others of its kind.", ["kind": ["type": "string", "enum": ["video", "audio"]]], required: ["kind"]),
-            tool("set_sequence", "Set sequence", "The frame size, frame rate and dynamic range of the cut.", ["width": ["type": "integer"], "height": ["type": "integer"], "fps": num("23.976, 24, 25, 29.97, 30, 50, 59.94, 60, 100, 119.88 or 120."),
+            tool("set_sequence", "Set sequence", "The frame size, frame rate and dynamic range of the cut, and the equalizer on the whole mix.", ["output_equalizer": equalizer("The whole mix's"), "width": ["type": "integer"], "height": ["type": "integer"], "fps": num("23.976, 24, 25, 29.97, 30, 50, 59.94, 60, 100, 119.88 or 120."),
                  "hdr": ["type": "boolean", "description": "true: HDR (HLG): HDR footage keeps its highlights in the viewer and the export (10-bit HEVC); false: SDR (Rec.709)."]]),
             tool("playback", "Playback", "Play, pause or move the playhead.", ["action": ["type": "string", "enum": ["play", "pause", "seek"]], "time": num("For seek.")], required: ["action"]),
             tool("history", "Undo or redo", "Undoes or redoes the last change (each tool call is one change).", ["action": ["type": "string", "enum": ["undo", "redo"]]], required: ["action"]),
@@ -547,20 +609,27 @@ enum MCPTools {
             }
             let fps = (args["fps"] as? Double).map(EditorModel.standardFPS)
             let hdr = args["hdr"] as? Bool
+            let equalize = try equalizerChange(args["output_equalizer"], "output_equalizer")
+            // The equalizer alone isn't a choice of frame size or rate: those stay free to follow the footage.
             if let draft {
-                draft.apply([.change(nil, "Sequence") { proj in
-                    if let size { proj.width = size.0; proj.height = size.1 }
-                    if let fps { proj.fps = fps }
-                    if let hdr { proj.hdr = hdr ? true : nil }
-                    proj.settingsLocked = true
-                }])
+                if equalize == nil || size != nil || fps != nil || hdr != nil {
+                    draft.apply([.change(nil, "Sequence") { proj in
+                        if let size { proj.width = size.0; proj.height = size.1 }
+                        if let fps { proj.fps = fps }
+                        if let hdr { proj.hdr = hdr ? true : nil }
+                        proj.settingsLocked = true
+                    }])
+                }
             } else {
                 if let size { model.setSequence(width: size.0, height: size.1) }
                 if let fps { model.setFPS(fps) }
                 if let hdr { model.setHDR(hdr) }
             }
+            if let equalize { try await perform([.change(nil, "Equalizer") { $0.outputEQ = equalize($0.outputEQ) }], model, who, draft) }
             let q = now()
-            return json(["width": q.width, "height": q.height, "fps": q.fps, "hdr": q.isHDR])
+            var set: [String: Any] = ["width": q.width, "height": q.height, "fps": q.fps, "hdr": q.isHDR]
+            if let e = q.outputEQ { set["output_equalizer"] = equalizerJSON(e) }
+            return json(set)
 
         case "playback":
             if let draft {
@@ -879,14 +948,18 @@ enum MCPTools {
         let tracks = p.videoTracks.enumerated().reversed().map { i, t in
             labelled(["name": "V\(i + 1)", "kind": "video", "hidden": t.hidden, "locked": t.locked], t)
         } + p.audioTracks.enumerated().map { i, t in
-            labelled(["name": "A\(i + 1)", "kind": "audio", "muted": t.muted, "solo": t.solo, "locked": t.locked, "gain_db": t.gainDB], t)
+            var d = labelled(["name": "A\(i + 1)", "kind": "audio", "muted": t.muted, "solo": t.solo, "locked": t.locked, "gain_db": t.gainDB], t)
+            if let e = t.eq { d["equalizer"] = equalizerJSON(e) }
+            return d
         }
+        var sequence: [String: Any] = ["width": p.width, "height": p.height, "fps": p.fps, "hdr": p.isHDR, "duration": round3(p.duration)]
+        if let e = p.outputEQ { sequence["output_equalizer"] = equalizerJSON(e) }
         let clips = p.clips.sorted {
             (trackName($0.trackID, p), $0.start) < (trackName($1.trackID, p), $1.start)
         }.map { clipJSON($0, p) }
         return [
             "name": title,
-            "sequence": ["width": p.width, "height": p.height, "fps": p.fps, "hdr": p.isHDR, "duration": round3(p.duration)],
+            "sequence": sequence,
             "playhead": round3(playhead),
             "tracks": tracks,
             "clips": clips,
@@ -992,10 +1065,11 @@ extension MCPTools {
             tool("detach_audio", "Detach audio", "Unlinks a video from its sound, so each can be moved, trimmed or deleted on its own.", ["clip_id": str("The video's or its sound's id.")], required: ["clip_id"]),
             tool("duplicate_clip", "Duplicate clip", "Copies a clip (and anything linked to it) to another time.",
                  ["clip_id": str("A clip's id."), "start": num("Where the copy starts (default: straight after the clip).")], required: ["clip_id"]),
-            tool("set_track", "Set track", "A track's label, switches and level.",
+            tool("set_track", "Set track", "A track's label, switches, level and equalizer.",
                  ["track": str("V1, V2… or A1, A2…"), "label": str("The track's label, shown in its header next to V1/A1 (empty clears it)."),
                   "hidden": ["type": "boolean", "description": "Video tracks."], "muted": ["type": "boolean", "description": "Audio tracks."],
-                  "solo": ["type": "boolean", "description": "Audio tracks."], "locked": ["type": "boolean"], "gain_db": num("Audio tracks, -60...12.")],
+                  "solo": ["type": "boolean", "description": "Audio tracks."], "locked": ["type": "boolean"], "gain_db": num("Audio tracks, -60...12."),
+                  "equalizer": equalizer("Audio tracks: the track's")],
                  required: ["track"]),
             tool("add_solid", "Add solid", "Adds a solid color (a background, a flash, a color card).",
                  ["color": str("Hex, like #000000 (default black)."), "start": num("Default 0."), "duration": num("Default 3."), "track": str("A video track (default: one that's free there).")]),
@@ -1545,8 +1619,10 @@ extension MCPTools {
             let hidden = args["hidden"] as? Bool, muted = args["muted"] as? Bool, solo = args["solo"] as? Bool, locked = args["locked"] as? Bool
             let gain = double(args["gain_db"]).map { $0.clamped(to: -60...12) }
             let label = args["label"] as? String
-            guard label != nil || hidden != nil || muted != nil || solo != nil || locked != nil || gain != nil else {
-                throw MCPToolError("Give label, hidden, muted, solo, locked or gain_db.")
+            let equalize = try equalizerChange(args["equalizer"], "equalizer")
+            if equalize != nil, isVideo { throw MCPToolError("Only audio tracks have an equalizer.") }
+            guard label != nil || hidden != nil || muted != nil || solo != nil || locked != nil || gain != nil || equalize != nil else {
+                throw MCPToolError("Give label, hidden, muted, solo, locked, gain_db or equalizer.")
             }
             try await perform([.change(nil, "Track") { q in
                 func edit(_ t: inout Track) {
@@ -1556,12 +1632,15 @@ extension MCPTools {
                     if let solo { t.solo = solo }
                     if let locked { t.locked = locked }
                     if let gain { t.gainDB = gain }
+                    if let equalize { t.eq = equalize(t.eq) }
                 }
                 if let j = q.videoTracks.firstIndex(where: { $0.id == id }) { edit(&q.videoTracks[j]) }
                 if let j = q.audioTracks.firstIndex(where: { $0.id == id }) { edit(&q.audioTracks[j]) }
             }], model, who, draft)
             let t = now().tracks(kind)[i - 1]
-            return json(["track": n, "label": t.name ?? "", "hidden": t.hidden, "muted": t.muted, "solo": t.solo, "locked": t.locked, "gain_db": round3(t.gainDB)])
+            var set: [String: Any] = ["track": n, "label": t.name ?? "", "hidden": t.hidden, "muted": t.muted, "solo": t.solo, "locked": t.locked, "gain_db": round3(t.gainDB)]
+            if let e = t.eq { set["equalizer"] = equalizerJSON(e) }
+            return json(set)
 
         case "add_solid":
             let color = try colorArg(args["color"]) ?? .black
