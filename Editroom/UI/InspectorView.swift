@@ -41,14 +41,17 @@ struct InspectorView: View {
                     .foregroundStyle(Theme.text)
                     .lineLimit(1)
                 Spacer()
-                // Add effect: one video, photo or solid picked.
+                // Add effect: visual clips (including titles), sound clips, or captions.
                 // + and ⋯ together, close like a small toolbar.
                 HStack(spacing: 2) {
-                    let visual = clips.filter { $0.kind != .audio }, sound = clips.filter { $0.kind == .audio }
-                    let pictures = !visual.isEmpty && visual.allSatisfy(\.isTransformable)
-                    if pictures || !sound.isEmpty { addEffectButton(pictures ? visual : [], sound: sound) }
-                    // The whole clip: copy and paste all its properties, reset them, take its effects off.
-                    if !clips.isEmpty { ClipPropertiesMenu(model: model) }
+                    if clips.isEmpty, showsCaptions {
+                        captionAddEffectButton()
+                    } else {
+                        let visual = clips.filter { $0.kind != .audio }, sound = clips.filter { $0.kind == .audio }
+                        if !visual.isEmpty || !sound.isEmpty { addEffectButton(visual, sound: sound) }
+                        // The whole clip: copy and paste all its properties, reset them, take its effects off.
+                        if !clips.isEmpty { ClipPropertiesMenu(model: model) }
+                    }
                 }
             }
             // 3 points less on the right: the header's ⋯ (in a 24-point button) lines up with the sections' (in 18).
@@ -135,12 +138,8 @@ struct InspectorView: View {
                 }
             }
             let done: (Bool) -> Void = { if !$0 { model.commitLive() } }
-            // Reset puts the look back as captions first had it; the shadow and the place have their own Reset.
-            let plainStyle: CaptionStyle = {
-                var d = CaptionStyle()
-                d.shadow = track.style.shadow; d.x = track.style.x; d.y = track.style.y
-                return d
-            }()
+            // Reset puts the look back as captions first had it; shadow, place and compositing have their own Reset.
+            let plainStyle = track.style.resettingLook
             InspectorSection("Style", menu: SectionMenu(reset: track.style == plainStyle ? nil : {
                 model.setCaptionStyle { $0 = plainStyle }
             }, resettable: true)) {
@@ -204,6 +203,7 @@ struct InspectorView: View {
             }
             captionShadowSection(track.style, done: done)
             captionTransformSection(track.style, done: done)
+            captionCompositingSection(track.style, done: done)
         }
     }
 
@@ -246,6 +246,63 @@ struct InspectorView: View {
                 }
             }
         }
+    }
+
+    /// The captions' blend mode and opacity: added from +, bypassed with its eye without losing settings.
+    @ViewBuilder private func captionCompositingSection(_ style: CaptionStyle, done: @escaping (Bool) -> Void) -> some View {
+        if let comp = style.compositing {
+            let copied = model.sectionCopies["Compositing"]?.compositing
+            InspectorSection("Compositing",
+                             menu: SectionMenu(
+                                 copy: {
+                                     var stub = Clip(trackID: UUID(), kind: .text, start: 0, duration: 1)
+                                     stub.compositing = comp
+                                     model.sectionCopies["Compositing"] = stub
+                                 },
+                                 paste: copied.map { v in { model.setCaptionStyle { $0.compositing = v } } },
+                                 copyable: true,
+                                 reset: comp.isNeutral ? nil : { model.setCaptionStyle { $0.compositing = Compositing(on: $0.compositing?.on ?? true) } },
+                                 resettable: true,
+                                 remove: { model.setCaptionStyle { $0.compositing = nil } }),
+                             marked: comp.isActive,
+                             accessory: AnyView(CaptionEye(on: comp.on) {
+                                 model.setCaptionStyle { $0.compositing?.on.toggle() }
+                             })) {
+                compositingRows(blendMode: comp.blendMode, opacity: comp.opacity, dim: !comp.on, done: done,
+                                onBlend: { mode in
+                                    model.setCaptionStyle { s in
+                                        var c = s.compositing ?? Compositing()
+                                        c.on = true
+                                        c.blendMode = mode
+                                        s.compositing = c
+                                    }
+                                },
+                                onOpacity: { value in
+                                    model.setCaptionStyle(live: true) { s in
+                                        var c = s.compositing ?? Compositing()
+                                        c.on = true
+                                        c.opacity = value
+                                        s.compositing = c
+                                    }
+                                })
+            }
+        }
+    }
+
+    private func captionAddEffectButton() -> AddEffectButton {
+        let missing = model.project.captions?.style.compositing == nil
+        let copied = model.sectionCopies["Compositing"]?.compositing
+        let add: (() -> Void)? = missing ? {
+            InspectorSectionState.open("Compositing")
+            model.setCaptionStyle { $0.compositing = Compositing() }
+            reveal = "Compositing"
+        } : nil
+        let paste: [(String, () -> Void)] = (missing && copied != nil) ? [("Paste Compositing", {
+            InspectorSectionState.open("Compositing")
+            model.setCaptionStyle { $0.compositing = copied }
+            reveal = "Compositing"
+        })] : []
+        return AddEffectButton(compositing: add, mask: nil, greenScreen: nil, pastes: paste)
     }
 
     /// A caption colour: its well, and for a part that can be off (highlight, outline) a chip to turn it on.
@@ -446,6 +503,7 @@ struct InspectorView: View {
         if !graded.isEmpty { colorSection(graded) }
         // Added effects, then the button to add another: one clip (a video, photo or solid) at a time.
         if !visual.isEmpty, visual.allSatisfy(\.isTransformable) { effectSections(visual) }
+        if !visual.isEmpty { compositingSection(visual) }
         if !audio.isEmpty { voiceIsolationSection(audio) }
         if !audio.isEmpty { equalizerSection(audio) }
     }
@@ -747,6 +805,7 @@ struct InspectorView: View {
         let ids = model.project.unlocked(Set((clips + sound).map(\.id)))
         let voices = sound.filter { ids.contains($0.id) }
         let targets = clips.filter { ids.contains($0.id) }
+        let transformable = targets.filter(\.isTransformable)
         let footage = targets.filter { $0.kind == .video || $0.kind == .image }
         let several = targets.count > 1
         /// Adds (or pastes) on the clips `which` picks, as one step.
@@ -785,7 +844,8 @@ struct InspectorView: View {
             grade: shown("Color", add(footage, lacking: { $0.grade == nil }) { $0.grade = ColorGrade() }),
             hueSaturation: shown("Hue/Saturation", add(footage, lacking: { $0.hueSaturation == nil }) { $0.hueSaturation = HueSaturation() }.map { f in { hueRange = .master; f() } }),
             levels: shown("Levels", add(footage, lacking: { $0.levels == nil }) { $0.levels = LevelsAdjust() }),
-            mask: shown("Mask", add(targets, lacking: { $0.mask == nil }) { $0.mask = ClipMask() }),
+            compositing: shown("Compositing", add(targets, lacking: { $0.compositing == nil }) { $0.compositing = Compositing() }),
+            mask: shown("Mask", add(transformable, lacking: { $0.mask == nil }) { $0.mask = ClipMask() }),
             greenScreen: shown("Green Screen", add(footage, lacking: { $0.greenScreen == nil }) { $0.greenScreen = ChromaKey() }),
             voiceIsolation: shown("Voice Isolation", add(voices, lacking: { $0.voiceIsolation == nil }) { $0.voiceIsolation = VoiceIsolation() }),
             equalizer: shown("Equalizer", add(voices, lacking: { $0.eq == nil }) { $0.eq = Equalizer() }),
@@ -794,7 +854,8 @@ struct InspectorView: View {
                      paste("Paste Hue/Saturation", model.sectionCopies["Hue/Saturation"]?.hueSaturation, footage,
                            lacking: { $0.hueSaturation == nil }) { c, v in c.hueSaturation = v },
                      paste("Paste Levels", model.sectionCopies["Levels"]?.levels, footage, lacking: { $0.levels == nil }) { c, v in c.levels = v },
-                     paste("Paste Mask", model.sectionCopies["Mask"]?.mask, targets, lacking: { $0.mask == nil }) { c, v in c.mask = v },
+                     paste("Paste Compositing", model.sectionCopies["Compositing"]?.compositing, targets, lacking: { $0.compositing == nil }) { c, v in c.compositing = v },
+                     paste("Paste Mask", model.sectionCopies["Mask"]?.mask, transformable, lacking: { $0.mask == nil }) { c, v in c.mask = v },
                      paste("Paste Green Screen", model.sectionCopies["Green Screen"]?.greenScreen, footage,
                            lacking: { $0.greenScreen == nil }) { c, v in c.greenScreen = v },
                      paste("Paste Voice Isolation", model.sectionCopies["Voice Isolation"]?.voiceIsolation, voices,
@@ -1456,6 +1517,71 @@ struct InspectorView: View {
                      format: { "\(Int($0.rounded()))" }, onEditing: done,
                      onChange: { v in update { $0.y = 0.5 + v.rounded() / h } })
         }
+    }
+
+    /// Blend mode and opacity for visual clips (video, image, solid, title), added from + and bypassed with its eye.
+    @ViewBuilder private func compositingSection(_ clips: [Clip]) -> some View {
+        let done: (Bool) -> Void = { if !$0 { model.commitLive() } }
+        if let c = clips.first(where: { $0.compositing != nil }), let comp = c.compositing {
+            let have = clips.filter { $0.compositing != nil }
+            let ids = model.project.unlocked(Set(have.map(\.id)))
+            InspectorSection("Compositing",
+                             menu: sectionMenu("Compositing", source: have.count == 1 ? c : nil, targets: have,
+                                               apply: { $0.compositing = $1.compositing },
+                                               resettable: true,
+                                               reset: comp.isNeutral ? nil : {
+                                                   effect(ids) { $0.compositing = Compositing(on: $0.compositing?.on ?? true) }
+                                               },
+                                               remove: { effect(ids) { $0.compositing = nil } }),
+                             marked: comp.isActive,
+                             accessory: AnyView(CaptionEye(on: comp.on) {
+                                 guard !ids.isEmpty else { return }
+                                 effect(ids) { $0.compositing?.on.toggle() }
+                             })) {
+                compositingRows(blendMode: comp.blendMode, opacity: comp.opacity, dim: !comp.on, done: done,
+                                onBlend: { mode in
+                                    guard !ids.isEmpty else { return }
+                                    effect(ids) {
+                                        var v = $0.compositing ?? Compositing()
+                                        v.on = true
+                                        v.blendMode = mode
+                                        $0.compositing = v
+                                    }
+                                },
+                                onOpacity: { value in
+                                    guard !ids.isEmpty else { return }
+                                    liveEffect(ids) {
+                                        var v = $0.compositing ?? Compositing()
+                                        v.on = true
+                                        v.opacity = value
+                                        $0.compositing = v
+                                    }
+                                })
+            }
+        }
+    }
+
+    /// Shared rows for Clip and Caption Compositing: Blend dropdown (12 grouped modes) and Opacity (0-100%).
+    private func compositingRows(blendMode: BlendMode, opacity: Double, dim: Bool, done: @escaping (Bool) -> Void,
+                                 onBlend: @escaping (BlendMode) -> Void,
+                                 onOpacity: @escaping (Double) -> Void) -> some View {
+        Group {
+            titleRow("Blend", icon: "square.on.square") {
+                MenuField(label: blendMode.label) {
+                    ForEach(Array(BlendMode.menuGroups.enumerated()), id: \.offset) { gi, group in
+                        if gi > 0 { Divider() }
+                        ForEach(group, id: \.self) { mode in
+                            Button(mode.label) { onBlend(mode) }
+                        }
+                    }
+                }
+                .frame(width: 150)
+            }
+            ParamRow(icon: .symbol("circle.lefthalf.filled"), label: "Opacity", value: opacity * 100, range: 0...100,
+                     format: { "\(Int($0.rounded()))%" }, onEditing: done,
+                     onChange: { v in onOpacity((v.rounded() / 100).clamped(to: 0...1)) })
+        }
+        .opacity(dim ? 0.5 : 1)
     }
 }
 
@@ -2180,6 +2306,7 @@ private struct AddEffectButton: View {
     var grade: (() -> Void)? = nil
     var hueSaturation: (() -> Void)? = nil
     var levels: (() -> Void)? = nil
+    var compositing: (() -> Void)? = nil
     let mask: (() -> Void)?
     let greenScreen: (() -> Void)?
     /// For sound: grading, masking and sound each in a group of their own.
@@ -2190,17 +2317,21 @@ private struct AddEffectButton: View {
     @State private var hovering = false
 
     var body: some View {
-        if grade != nil || hueSaturation != nil || levels != nil || mask != nil || greenScreen != nil || voiceIsolation != nil || equalizer != nil || !pastes.isEmpty {
+        let hasColor = grade != nil || hueSaturation != nil || levels != nil
+        let hasPicture = compositing != nil || mask != nil || greenScreen != nil
+        let hasSound = voiceIsolation != nil || equalizer != nil
+        if hasColor || hasPicture || hasSound || !pastes.isEmpty {
             Menu {
                 if let grade { Button("Color", action: grade) }
                 if let hueSaturation { Button("Hue/Saturation", action: hueSaturation) }
                 if let levels { Button("Levels", action: levels) }
-                // Colour above, the rest below.
-                if (grade != nil || hueSaturation != nil || levels != nil) && (mask != nil || greenScreen != nil) { Divider() }
+                // Colour above, compositing/masking in the middle, sound below.
+                if hasColor && hasPicture { Divider() }
+                if let compositing { Button("Compositing", action: compositing) }
                 if let mask { Button("Mask", action: mask) }
                 if let greenScreen { Button("Green Screen", action: greenScreen) }
-                if voiceIsolation != nil || equalizer != nil {
-                    if grade != nil || hueSaturation != nil || levels != nil || mask != nil || greenScreen != nil { Divider() }
+                if hasSound {
+                    if hasColor || hasPicture { Divider() }
                     if let voiceIsolation { Button("Voice Isolation", action: voiceIsolation) }
                     if let equalizer { Button("Equalizer", action: equalizer) }
                 }

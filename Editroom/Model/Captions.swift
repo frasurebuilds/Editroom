@@ -37,6 +37,8 @@ struct CaptionStyle: Codable, Hashable {
     var x: Double?
     /// Words appear as they're said, the caption filling in.
     var reveal: Bool?
+    /// Blend mode and opacity for the caption track; nil means Normal at 100%.
+    var compositing: Compositing?
 
     static let sizeRange = 28.0...400.0
     static let trackingRange = -50.0...100.0
@@ -49,6 +51,15 @@ struct CaptionStyle: Codable, Hashable {
     static func restingAcross(_ align: CaptionAlign) -> Double { align == .left ? 0.07 : align == .right ? 0.93 : 0.5 }
     var reveals: Bool { reveal == true }
     var showsShadow: Bool { shadow?.on == true }
+    var effectiveBlendMode: BlendMode { compositing?.effectiveBlendMode ?? .normal }
+    var effectiveOpacity: Double { compositing?.effectiveOpacity ?? 1.0 }
+
+    /// The default look, keeping sections that have their own Reset (shadow, place, compositing).
+    var resettingLook: CaptionStyle {
+        var d = CaptionStyle()
+        d.shadow = shadow; d.x = x; d.y = y; d.compositing = compositing
+        return d
+    }
 
     init() {}
 
@@ -69,6 +80,7 @@ struct CaptionStyle: Codable, Hashable {
         align = try c.decodeIfPresent(CaptionAlign.self, forKey: .align)
         x = try c.decodeIfPresent(Double.self, forKey: .x)
         reveal = try c.decodeIfPresent(Bool.self, forKey: .reveal)
+        compositing = try c.decodeIfPresent(Compositing.self, forKey: .compositing)
     }
 }
 

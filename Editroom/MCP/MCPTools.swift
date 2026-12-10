@@ -110,6 +110,9 @@ enum MCPTools {
                   "shadow_blur": num("Softness, 0...60 in the size's points (default 14; turns the shadow on)."),
                   "shadow_distance": num("How far it falls, 0...60 in the size's points (default 5; turns the shadow on)."),
                   "shadow_angle": num("Which way it falls, degrees clockwise from straight up: 90 right, 180 down (default 180; turns the shadow on)."),
+                  "blend_mode": ["type": "string", "enum": BlendMode.allCases.map(\.rawValue), "description": "How captions blend over the video (default normal)."],
+                  "opacity": num("Caption opacity, 0...1 (default 1)."),
+                  "compositing": ["type": "boolean", "description": "Blend mode and opacity on or off (false bypasses them without losing the settings)."],
                   "align": str("left, center (default) or right."),
                   "x": num("Where they sit across the frame, 0 (left) to 1 (right): the middle of centered captions, the edge of left or right ones (default 0.5, or 0.07 for left and 0.93 for right)."),
                   "reveal": ["type": "boolean", "description": "Each word appears as it's said, instead of the whole caption at once (default false)."],
@@ -872,6 +875,9 @@ enum MCPTools {
             d["drop_shadow"] = ["on": s.on, "color": hex(s.color), "opacity": round3(s.opacity), "blur": round3(s.blur), "distance": round3(s.distance),
                                "angle": round3(s.angle ?? 180)] as [String: Any]
         }
+        if let comp = c.compositing {
+            d["compositing"] = ["on": comp.on, "blend_mode": comp.blendMode.rawValue, "opacity": round3(comp.opacity)] as [String: Any]
+        }
         if let g = c.grade {
             var gd: [String: Any] = [:]
             if let look = g.look { gd["look"] = g.lookLabel; if look != g.lookLabel { gd["look_file"] = look } }
@@ -949,6 +955,9 @@ enum MCPTools {
             d["shadow"] = ["on": sh.on, "color": hex(sh.color), "opacity": round3(sh.opacity), "blur": round3(sh.blur),
                            "distance": round3(sh.distance), "angle": round3(sh.angle ?? 180)] as [String: Any]
         }
+        if let comp = s.compositing {
+            d["compositing"] = ["on": comp.on, "blend_mode": comp.blendMode.rawValue, "opacity": round3(comp.opacity)] as [String: Any]
+        }
         if s.alignment != .center { d["align"] = s.alignment.rawValue }
         if let v = s.x { d["x"] = round3(v) }
         if s.reveals { d["reveal"] = true }
@@ -994,7 +1003,27 @@ enum MCPTools {
         }
         if let v = double(args["x"]) { steps.append { $0.x = v == CaptionStyle.restingAcross($0.alignment) ? nil : v.clamped(to: 0...1) } }
         if let v = args["reveal"] as? Bool { steps.append { $0.reveal = v ? true : nil } }
+        let blendMode = try blendModeArg(args["blend_mode"])
+        let compOpacity = double(args["opacity"]).map { $0.clamped(to: 0...1) }
+        let compOn = args["compositing"] as? Bool
+        if blendMode != nil || compOpacity != nil || compOn != nil {
+            steps.append { s in
+                var c = s.compositing ?? Compositing()
+                c.on = compOn ?? true
+                if let blendMode { c.blendMode = blendMode }
+                if let compOpacity { c.opacity = compOpacity }
+                s.compositing = c
+            }
+        }
         return { s in for step in steps { step(&s) } }
+    }
+
+    private static func blendModeArg(_ value: Any?) throws -> BlendMode? {
+        guard let raw = value as? String else { return nil }
+        guard let mode = BlendMode.parse(raw) else {
+            throw MCPToolError("blend_mode is one of: \(BlendMode.allCases.map(\.rawValue).joined(separator: ", ")).")
+        }
+        return mode
     }
 }
 
@@ -1024,9 +1053,10 @@ extension MCPTools {
             tool("delete_markers", "Delete markers", "Removes markers.", ["marker_ids": ["type": "array", "items": ["type": "string"]], "all": ["type": "boolean", "description": "Remove every marker."]]),
             tool("set_in_out", "Set in and out", "The in/out range: what Loop plays and what export can be limited to (range_only).",
                  ["in": num("Timeline seconds."), "out": num("Timeline seconds."), "clear": ["type": "boolean", "description": "Remove the range."]]),
-            tool("set_effects", "Hue/saturation, levels, mask, green screen and voice isolation",
-                 "Effects on a video, photo or solid, and Voice Isolation and the equalizer on sound. voice_isolation (a sound clip, or a video's linked sound): as Final Cut's, keeps the voice and takes out everything else (noise, room, music); amount (0...100, default 100: all of it out); it's made in the background the first time. equalizer (a sound clip, or a video's linked sound): a preset (clearer_voice; background_music for music under talking; fuller; crisper; phone_call; flat), then bass, mid and treble in dB (-12...12) and low_cut (takes out hum, wind and traffic rumble) to adjust it. hue_saturation (video and photos): Photoshop's Hue/Saturation, for all colors (range master) or one range of them. levels (video and photos): black and white points, 0...255. mask: a rectangle on the clip's picture (before set_transform moves and scales it, so it goes with it), corners 100 for fully round (a circle when square), a shadow under it; a rounded mask with a shadow plus a smaller scale makes a picture-in-picture. green_screen: takes the green (or blue) screen out of the picture, showing what's on the tracks below. Give an object to add or change one (leave out what shouldn't change); {\"remove\": true} takes it off.",
-                 ["clip_id": str("A video, photo or solid clip's id."),
+            tool("set_effects", "Compositing, hue/saturation, levels, mask, green screen, voice isolation and equalizer",
+                 "Effects on a video, photo or solid, compositing (blend mode and opacity) on any visual clip including titles, and Voice Isolation and the equalizer on sound. compositing: blend_mode (normal, darken, multiply, lighten, screen, add, overlay, soft_light, hard_light, difference, exclusion, luminosity) and opacity (0...1), with on (false bypasses without losing settings). voice_isolation (a sound clip, or a video's linked sound): as Final Cut's, keeps the voice and takes out everything else (noise, room, music); amount (0...100, default 100: all of it out); it's made in the background the first time. equalizer (a sound clip, or a video's linked sound): a preset (clearer_voice; background_music for music under talking; fuller; crisper; phone_call; flat), then bass, mid and treble in dB (-12...12) and low_cut (takes out hum, wind and traffic rumble) to adjust it. hue_saturation (video and photos): Photoshop's Hue/Saturation, for all colors (range master) or one range of them. levels (video and photos): black and white points, 0...255. mask: a rectangle on the clip's picture (before set_transform moves and scales it, so it goes with it), corners 100 for fully round (a circle when square), a shadow under it; a rounded mask with a shadow plus a smaller scale makes a picture-in-picture. green_screen: takes the green (or blue) screen out of the picture, showing what's on the tracks below. Give an object to add or change one (leave out what shouldn't change); {\"remove\": true} takes it off.",
+                 ["clip_id": str("A video, photo, solid, title or sound clip's id."),
+                  "compositing": ["type": "object", "description": "remove (true resets to normal at 100%), on (boolean: false bypasses without losing settings), blend_mode (\(BlendMode.allCases.map(\.rawValue).joined(separator: ", "))), opacity (0...1, default 1). Works on video, photos, solids and titles."],
                   "hue_saturation": ["type": "object", "description": "remove (true takes it off), on (boolean), range (master, reds, yellows, greens, cyans, blues or magentas; default master), hue (degrees, -180...180), saturation (-100...100), lightness (-100...100). Each range keeps its own values."],
                   "levels": ["type": "object", "description": "remove (true takes it off), on (boolean), black (0...254: this and darker becomes black), white (1...255: this and brighter becomes white), midtones (on the same 0...255 scale, between black and white: halfway leaves the midtones, nearer black brightens them, nearer white darkens them; it keeps them in proportion if black or white move after). Give black and white first when changing them too."],
                   "mask": ["type": "object", "description": "remove (true takes it off), on (boolean), x and y (its centre, 0...1 from the top left of the frame), width and height (0...1 of the frame), corners (0...100, 100 fully round), feather (soft edge, points for a 1080-pixel-tall frame, 0...200), shadow (0...100, a soft shadow under it; 0 none)."],
@@ -1073,6 +1103,9 @@ extension MCPTools {
                   "shadow_blur": num("Softness in points, for a 1080-pixel-tall frame (0...60; default 14; turns the shadow on)."),
                   "shadow_distance": num("How far it falls, in points for a 1080-pixel-tall frame (0...60; default 5; turns the shadow on)."),
                   "shadow_angle": num("Which way it falls, degrees clockwise from straight up: 90 right, 180 down (default 180; turns the shadow on)."),
+                  "blend_mode": ["type": "string", "enum": BlendMode.allCases.map(\.rawValue), "description": "How the title blends over the video (default normal)."],
+                  "opacity": num("Title opacity, 0...1 (default 1)."),
+                  "compositing": ["type": "boolean", "description": "Blend mode and opacity on or off (false bypasses them without losing the settings)."],
                   "tracking": num("Space between letters, as a percentage of the size, on top of the font's kerning (-50...100; 0 is the font's own).")]),
             tool("freeze_frame", "Freeze frame", "Holds one frame of a video clip: the clip is cut there, the held frame goes in, and what follows on its tracks moves along to make room.",
                  ["clip_id": str("A video clip's id."), "at": num("Timeline time inside the clip (default: its middle)."), "seconds": num("How long to hold (default 2).")],
@@ -1336,7 +1369,30 @@ extension MCPTools {
                 try await perform(enhanceEdits, model, who, draft)
                 return json(clipsJSON([c.id], now()))
             }
-            guard c.isTransformable else { throw MCPToolError(c.kind == .text ? "Titles have their own outline and shadow: set_title_style." : "Sound has no picture.") }
+            let hasOtherVisual = args["mask"] != nil || args["green_screen"] != nil || args["hue_saturation"] != nil || args["levels"] != nil
+            if c.kind == .text {
+                guard !hasOtherVisual else { throw MCPToolError("Titles have their own outline and shadow: set_title_style.") }
+                guard args["compositing"] != nil else { throw MCPToolError("Titles take compositing in set_effects, or use set_title_style.") }
+            } else {
+                guard c.isTransformable else { throw MCPToolError("Sound has no picture.") }
+            }
+            var comp = c.compositing
+            if removes(args["compositing"]) {
+                comp = nil
+            } else if let o = args["compositing"] as? [String: Any] {
+                var v = comp ?? Compositing()
+                v.on = o["on"] as? Bool ?? true
+                if let m = try blendModeArg(o["blend_mode"]) { v.blendMode = m }
+                if let x = double(o["opacity"]) { v.opacity = x.clamped(to: 0...1) }
+                comp = v
+            }
+            if c.kind == .text {
+                let cp = comp
+                try await perform([.change(c.id, "Compositing") { q in
+                    if let i = q.index(of: c.id) { q.clips[i].compositing = cp }
+                }], model, who, draft)
+                return json(clipsJSON([c.id], now()))
+            }
             var mask = c.mask, key = c.greenScreen, shadow = c.dropShadow
             if removes(args["mask"]) { mask = nil } else if let o = args["mask"] as? [String: Any] {
                 var m = mask ?? ClipMask()
@@ -1383,7 +1439,7 @@ extension MCPTools {
                 if v.white <= v.black { v.white = min(255, v.black + 1) }
                 levels = v
             }
-            let (m, k, s, hs, lv) = (mask, key, shadow, hueSat, levels)
+            let (m, k, s, hs, lv, cp) = (mask, key, shadow, hueSat, levels, comp)
             try await perform([.change(c.id, "Effects") { q in
                 guard let i = q.index(of: c.id) else { return }
                 q.clips[i].mask = m
@@ -1391,6 +1447,7 @@ extension MCPTools {
                 q.clips[i].dropShadow = s
                 q.clips[i].hueSaturation = hs
                 q.clips[i].levels = lv
+                q.clips[i].compositing = cp
             }] + enhanceEdits, model, who, draft)
             return json(clipsJSON([c.id], now()))
 
@@ -1541,10 +1598,14 @@ extension MCPTools {
             let shadowDistance = double(args["shadow_distance"]).map { $0.clamped(to: 0...60) }
             let shadowAngle = double(args["shadow_angle"]).map { a -> Double in let r = a.truncatingRemainder(dividingBy: 360); return r < 0 ? r + 360 : r }
             let tracking = double(args["tracking"]).map { $0.clamped(to: -50...100) }
+            let blendMode = try blendModeArg(args["blend_mode"])
+            let compOpacity = double(args["opacity"]).map { $0.clamped(to: 0...1) }
+            let compOn = args["compositing"] as? Bool
             let outlineSet = outlineOn != nil || outlineColor != nil || outlineWidth != nil
             let shadowSet = shadowOn != nil || shadowColor != nil || shadowOpacity != nil || shadowBlur != nil || shadowDistance != nil || shadowAngle != nil
-            guard font != nil || color != nil || words != nil || size != nil || bold != nil || x != nil || y != nil || tracking != nil || outlineSet || shadowSet else {
-                throw MCPToolError("Give at least one of text, font, size, bold, color, x, y, tracking, outline…, shadow….")
+            let compSet = blendMode != nil || compOpacity != nil || compOn != nil
+            guard font != nil || color != nil || words != nil || size != nil || bold != nil || x != nil || y != nil || tracking != nil || outlineSet || shadowSet || compSet else {
+                throw MCPToolError("Give at least one of text, font, size, bold, color, x, y, tracking, outline…, shadow…, blend_mode, opacity, compositing.")
             }
             func restyle(_ q: inout Project, _ id: UUID) {
                 guard let i = q.index(of: id) else { return }
@@ -1571,6 +1632,13 @@ extension MCPTools {
                     if let shadowDistance { s.distance = shadowDistance }
                     if let shadowAngle { s.angle = shadowAngle == 180 ? nil : shadowAngle }
                     q.clips[i].text.shadow = s
+                }
+                if compSet {
+                    var cp = q.clips[i].compositing ?? Compositing()
+                    cp.on = compOn ?? true
+                    if let blendMode { cp.blendMode = blendMode }
+                    if let compOpacity { cp.opacity = compOpacity }
+                    q.clips[i].compositing = cp
                 }
             }
             var edits: [MagicEdit] = []

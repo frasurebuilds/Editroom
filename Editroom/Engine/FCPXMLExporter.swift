@@ -174,6 +174,12 @@ enum FCPXMLExporter {
                 let py = -tr.y * 100.0
                 inner += "\(indent)    <adjust-transform position=\"\(fmt(px)) \(fmt(py))\" scale=\"\(fmt(tr.scale)) \(fmt(tr.scale))\"/>\n"
             }
+            if clip.kind != .audio, let comp = clip.compositing, comp.isActive {
+                let modeAttr = comp.blendMode.fcpxmlMode.map { " mode=\"\($0)\"" } ?? ""
+                if !modeAttr.isEmpty || comp.opacity < 0.999 {
+                    inner += "\(indent)    <adjust-blend amount=\"\(fmt(comp.opacity))\"\(modeAttr)/>\n"
+                }
+            }
 
             // Speed / freeze timeMap.
             if clip.isFreeze || (clip.playsSource && abs(clip.speed - 1) > 1e-4) {

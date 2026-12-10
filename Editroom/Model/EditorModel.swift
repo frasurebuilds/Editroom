@@ -2615,7 +2615,7 @@ final class EditorModel: ObservableObject {
         copiedProperties = s
     }
 
-    /// Everything about how a clip looks and sounds onto every picked clip it fits, as one undo step: Transform, Color,
+    /// Everything about how a clip looks and sounds onto every picked clip it fits, as one undo step: Transform, Compositing, Color,
     /// Hue/Saturation, Levels, Mask, Green Screen, fades and volume. Not speed (it would change lengths) or transitions.
     func pasteProperties() {
         guard let copied = copiedProperties else { return }
@@ -2634,6 +2634,7 @@ final class EditorModel: ObservableObject {
                 } else if let s = copied.picture {
                     c.fadeIn = min(s.fadeIn, c.duration); c.fadeOut = min(s.fadeOut, c.duration)
                     c.fadeInCurve = s.fadeInCurve; c.fadeOutCurve = s.fadeOutCurve
+                    c.compositing = s.compositing
                     if c.isTransformable, s.isTransformable {
                         c.transform = s.transform
                         c.mask = s.mask
@@ -2654,7 +2655,8 @@ final class EditorModel: ObservableObject {
     /// The picked clips that have anything to reset, or an effect to remove.
     var canResetProperties: Bool {
         project.clips.contains { c in
-            selection.contains(c.id) && (c.transform.map { !$0.isIdentity } ?? false || c.fadeIn > 0 || c.fadeOut > 0
+            selection.contains(c.id) && (c.transform.map { !$0.isIdentity } ?? false || c.compositing.map { !$0.isNeutral } ?? false
+                || c.fadeIn > 0 || c.fadeOut > 0
                 || c.gainDB != 0 || c.grade.map { !$0.isNeutral } ?? false || c.hueSaturation.map { !$0.isNeutral } ?? false
                 || c.levels.map { !$0.isNeutral } ?? false || c.mask.map { $0 != ClipMask() } ?? false
                 || c.greenScreen.map { $0 != ChromaKey() } ?? false || c.voiceIsolation.map { $0 != VoiceIsolation(on: $0.on) } ?? false
@@ -2664,7 +2666,7 @@ final class EditorModel: ObservableObject {
     var canRemoveEffects: Bool {
         project.clips.contains { c in
             selection.contains(c.id) && (c.grade != nil || c.hueSaturation != nil || c.levels != nil || c.mask != nil
-                || c.greenScreen != nil || c.dropShadow != nil || c.voiceIsolation != nil || c.eq != nil)
+                || c.greenScreen != nil || c.dropShadow != nil || c.compositing != nil || c.voiceIsolation != nil || c.eq != nil)
         }
     }
 
@@ -2682,6 +2684,7 @@ final class EditorModel: ObservableObject {
                 if c.levels != nil { c.levels = LevelsAdjust() }
                 if c.mask != nil { c.mask = ClipMask() }
                 if c.greenScreen != nil { c.greenScreen = ChromaKey() }
+                if c.compositing != nil { c.compositing = Compositing() }
                 if c.voiceIsolation != nil { c.voiceIsolation = VoiceIsolation() }
                 if c.eq != nil { c.eq = Equalizer() }
                 p.clips[i] = c
@@ -2699,6 +2702,7 @@ final class EditorModel: ObservableObject {
                 p.clips[i].mask = nil
                 p.clips[i].greenScreen = nil
                 p.clips[i].dropShadow = nil
+                p.clips[i].compositing = nil
                 p.clips[i].voiceIsolation = nil
                 p.clips[i].eq = nil
             }

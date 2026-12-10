@@ -185,6 +185,8 @@ struct Clip: Identifiable, Codable, Hashable {
     var grade: ColorGrade?
     /// Size and placement for video, image and solid clips; nil means fitted to the frame.
     var transform: ClipTransform?
+    /// Blend mode and opacity for visual clips (including titles); nil means Normal at 100%.
+    var compositing: Compositing?
     /// A transition into this clip from the clip that ends where it starts, on the same track.
     var transitionIn: Transition?
     /// A freeze frame: shows the single frame at `sourceStart` for its whole length.
@@ -218,6 +220,8 @@ struct Clip: Identifiable, Codable, Hashable {
 
     /// Clips that can be scaled and moved in the frame (text has its own placement).
     var isTransformable: Bool { kind == .video || kind == .image || kind == .solid }
+    var effectiveBlendMode: BlendMode { compositing?.effectiveBlendMode ?? .normal }
+    var effectiveOpacity: Double { compositing?.effectiveOpacity ?? 1.0 }
 
     var end: Double { start + duration }
 
@@ -434,6 +438,121 @@ struct ClipTransform: Codable, Hashable {
 
     var isIdentity: Bool { self == ClipTransform() }
     static let scaleRange = 0.05...10.0
+}
+
+/// How a visual layer blends over the tracks below it, backed 1:1 by Core Image blend filters.
+enum BlendMode: String, Codable, Hashable, CaseIterable {
+    case normal
+    case darken
+    case multiply
+    case lighten
+    case screen
+    case add
+    case overlay
+    case softLight = "soft_light"
+    case hardLight = "hard_light"
+    case difference
+    case exclusion
+    case luminosity
+
+    var label: String {
+        switch self {
+        case .normal: "Normal"
+        case .darken: "Darken"
+        case .multiply: "Multiply"
+        case .lighten: "Lighten"
+        case .screen: "Screen"
+        case .add: "Add"
+        case .overlay: "Overlay"
+        case .softLight: "Soft Light"
+        case .hardLight: "Hard Light"
+        case .difference: "Difference"
+        case .exclusion: "Exclusion"
+        case .luminosity: "Luminosity"
+        }
+    }
+
+    var ciFilterName: String? {
+        switch self {
+        case .normal: nil
+        case .darken: "CIDarkenBlendMode"
+        case .multiply: "CIMultiplyBlendMode"
+        case .lighten: "CILightenBlendMode"
+        case .screen: "CIScreenBlendMode"
+        case .add: "CILinearDodgeBlendMode"
+        case .overlay: "CIOverlayBlendMode"
+        case .softLight: "CISoftLightBlendMode"
+        case .hardLight: "CIHardLightBlendMode"
+        case .difference: "CIDifferenceBlendMode"
+        case .exclusion: "CIExclusionBlendMode"
+        case .luminosity: "CILuminosityBlendMode"
+        }
+    }
+
+    /// Built-in Final Cut Pro XML 1.10 `<adjust-blend mode="...">` identifier (nil for Normal and Luminosity,
+    /// which has no built-in FCPXML 1.10 blend mode ID).
+    var fcpxmlMode: String? {
+        switch self {
+        case .normal, .luminosity: nil
+        case .darken: "3 (Darken)"
+        case .multiply: "4 (Multiply)"
+        case .add: "8 (Add)"
+        case .lighten: "9 (Lighten)"
+        case .screen: "10 (Screen)"
+        case .overlay: "14 (Overlay)"
+        case .softLight: "15 (Soft Light)"
+        case .hardLight: "16 (Hard Light)"
+        case .difference: "22 (Difference)"
+        case .exclusion: "23 (Exclusion)"
+        }
+    }
+
+    static let menuGroups: [[BlendMode]] = [
+        [.normal],
+        [.darken, .multiply],
+        [.lighten, .screen, .add],
+        [.overlay, .softLight, .hardLight],
+        [.difference, .exclusion],
+        [.luminosity],
+    ]
+
+    /// Parses snake_case, camelCase, hyphenated, or display-name spellings (case-insensitively).
+    static func parse(_ raw: String) -> BlendMode? {
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: " ", with: "")
+        return Self.allCases.first {
+            $0.rawValue.replacingOccurrences(of: "_", with: "") == key
+        }
+    }
+}
+
+/// Blend mode and opacity for a visual clip or the caption track; `on == false` bypasses without losing settings.
+struct Compositing: Codable, Hashable {
+    var on = true
+    var blendMode: BlendMode = .normal
+    /// 0...1 (1 is fully opaque).
+    var opacity = 1.0
+
+    init(on: Bool = true, blendMode: BlendMode = .normal, opacity: Double = 1.0) {
+        self.on = on
+        self.blendMode = blendMode
+        self.opacity = opacity.clamped(to: 0...1)
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        on = try c.decodeIfPresent(Bool.self, forKey: .on) ?? true
+        blendMode = try c.decodeIfPresent(BlendMode.self, forKey: .blendMode) ?? .normal
+        opacity = (try c.decodeIfPresent(Double.self, forKey: .opacity) ?? 1.0).clamped(to: 0...1)
+    }
+
+    var isNeutral: Bool { blendMode == .normal && opacity >= 0.999 }
+    var isActive: Bool { on && !isNeutral }
+    var effectiveBlendMode: BlendMode { on ? blendMode : .normal }
+    var effectiveOpacity: Double { on ? opacity.clamped(to: 0...1) : 1.0 }
 }
 
 enum MediaKind: String, Codable { case video, audio, image }

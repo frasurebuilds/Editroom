@@ -79,6 +79,7 @@ enum CaptionRenderer {
         var look = style
         look.y = 0
         look.x = nil
+        look.compositing = nil
         let key = Key(layer: CaptionLayer(start: 0, end: 0, words: layer.words, lit: layer.lit, style: look, shown: layer.shown,
                                           font: layer.font),
                       w: Int(output.width), h: Int(output.height))

@@ -50,6 +50,8 @@ struct RenderLayer {
     /// A Log clip's Exposure, Temperature and Highlights, applied in its conversion.
     let camera: SourceColor.Camera
     let transform: ClipTransform?
+    let blendMode: BlendMode
+    let baseOpacity: Double
     /// Added effects that are on (nil when there's none, or it's switched off).
     let mask: ClipMask?
     let greenScreen: ChromaKey?
@@ -73,6 +75,8 @@ struct RenderLayer {
         self.color = color
         camera = color.isLog ? SourceColor.Camera(clip.grade) : SourceColor.Camera()
         transform = clip.transform.flatMap { $0.isIdentity ? nil : $0 }
+        blendMode = clip.effectiveBlendMode
+        baseOpacity = clip.effectiveOpacity
         // Titles and sound have no effects.
         let effects = clip.kind == .video || clip.kind == .image || clip.kind == .solid
         mask = effects ? clip.mask.flatMap { $0.on ? $0 : nil } : nil
@@ -103,7 +107,7 @@ struct RenderLayer {
         if fadeOut > 0 { o = min(o, outCurve.apply((fadeEnd - ft) / fadeOut)) }
         if let r = reveal, r.kind != .wipe { o *= r.progress(t) }
         if let c = conceal { o *= 1 - c.progress(t) }
-        return max(0, min(1, o))
+        return max(0, min(1, o * baseOpacity))
     }
 
     /// For a wipe in progress, how much of the picture (from the left) is showing.
@@ -116,7 +120,7 @@ struct RenderLayer {
     /// True when this layer is 100% opaque and covers every pixel of `canvas` at time `t`,
     /// allowing the compositor to skip decoding and rendering all layers underneath it.
     func occludesCanvas(at t: Double, opacity: Double) -> Bool {
-        guard fillsCanvas, opacity >= 0.999, mask == nil, greenScreen == nil, dropShadow == nil, wipe(at: t) == nil else {
+        guard fillsCanvas, blendMode == .normal, opacity >= 0.999, mask == nil, greenScreen == nil, dropShadow == nil, wipe(at: t) == nil else {
             return false
         }
         if let tf = transform?.at(t - fadeStart) {
@@ -411,22 +415,46 @@ class TimelineCompositor: NSObject, AVVideoCompositing {
                 ])
             }
             if let base = out {
-                out = image.composited(over: base)
+                out = Self.composite(image, over: base, mode: layer.blendMode, hdr: instruction.hdr).cropped(to: frame)
             } else if layer.occludesCanvas(at: t, opacity: opacity) {
                 out = image
             } else {
                 out = image.composited(over: CIImage(color: .black).cropped(to: frame))
             }
         }
+        let hasVisualUnderlay = out != nil
+        let outputBounds = CGRect(origin: .zero, size: output)
         var composed = out ?? CIImage(color: .black).cropped(to: frame)
         if instruction.offset != .zero || output != size {
             composed = composed.transformed(by: CGAffineTransform(translationX: -instruction.offset.x, y: -instruction.offset.y))
         }
-        composed = composed.cropped(to: CGRect(origin: .zero, size: output))
+        composed = composed.cropped(to: outputBounds)
         for caption in instruction.captions where t >= caption.start && t < caption.end {
-            if let image = caption.image(output: output) { composed = image.composited(over: composed) }
+            let capOpacity = caption.style.effectiveOpacity
+            if capOpacity <= 0.001 { continue }
+            guard var image = caption.image(output: output) else { continue }
+            if capOpacity < 0.999 {
+                image = image.applyingFilter("CIColorMatrix", parameters: [
+                    "inputAVector": CIVector(x: 0, y: 0, z: 0, w: capOpacity),
+                ])
+            }
+            let mode = hasVisualUnderlay ? caption.style.effectiveBlendMode : .normal
+            composed = Self.composite(image, over: composed, mode: mode, hdr: instruction.hdr).cropped(to: outputBounds)
         }
-        return composed.cropped(to: CGRect(origin: .zero, size: output))
+        return composed.cropped(to: outputBounds)
+    }
+
+    /// Composites `top` over `base` using `mode`. In HDR projects (extended linear Rec.2020), non-normal
+    /// blend filters round-trip through display-referred HLG so highlights > 1.0 don't invert or clip.
+    static func composite(_ top: CIImage, over base: CIImage, mode: BlendMode, hdr: Bool) -> CIImage {
+        guard let filter = mode.ciFilterName else { return top.composited(over: base) }
+        if hdr {
+            let fg = top.matchedFromWorkingSpace(to: hlg) ?? top
+            let bg = base.matchedFromWorkingSpace(to: hlg) ?? base
+            let blended = fg.applyingFilter(filter, parameters: [kCIInputBackgroundImageKey: bg])
+            return blended.matchedToWorkingSpace(from: hlg) ?? blended
+        }
+        return top.applyingFilter(filter, parameters: [kCIInputBackgroundImageKey: base])
     }
 }
 

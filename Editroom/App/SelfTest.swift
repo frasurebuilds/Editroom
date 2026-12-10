@@ -3645,6 +3645,7 @@ enum SelfTest {
         }
         ok = captionStyle() && ok
         ok = await alphaCheck(outDir) && ok
+        ok = await compositingTests() && ok
         log(ok ? "SELFTEST OK" : "SELFTEST FAIL")
     }
 }
